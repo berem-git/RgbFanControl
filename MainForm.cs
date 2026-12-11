@@ -30,7 +30,7 @@ sealed class MainForm : Form
         public required ISensor Control;
         public ISensor? Rpm;
         public string Mode = "bios"; // "bios" | "curve"
-        public string Sensor = "";
+        public string Sensor = ""; // always the CPU package temperature (set at start); saved rules' sensor is ignored
         public string Curve = "40:30 60:45 75:70 85:100";
         public string? Error;
     }
@@ -325,7 +325,6 @@ sealed class MainForm : Form
             {
                 f.Mode = "curve";
                 f.Curve = rule.Curve;
-                if (temps.Any(t => t.Identifier.ToString() == rule.Sensor)) f.Sensor = rule.Sensor;
             }
             else f.Mode = "bios";
         }
@@ -556,9 +555,7 @@ sealed class MainForm : Form
                     var fan = fans.First(f => f.Control.Identifier.ToString() == m.GetProperty("id").GetString());
                     var mode = m.GetProperty("mode").GetString() == "curve" ? "curve" : "bios";
                     var curve = Curve.Format(Curve.Parse(m.GetProperty("curve").GetString() ?? "")); // throws on bad input
-                    var sensor = m.GetProperty("sensor").GetString() ?? "";
-                    if (!temps.Any(t => t.Identifier.ToString() == sensor)) throw new FormatException("нет такого датчика");
-                    (fan.Mode, fan.Curve, fan.Sensor, preset) = (mode, curve, sensor, null);
+                    (fan.Mode, fan.Curve, preset) = (mode, curve, null);
                     Save();
                     Tick();
                     break;

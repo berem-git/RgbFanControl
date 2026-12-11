@@ -685,7 +685,6 @@ function renderPresets() {
   box.append(add);
 }
 
-const tempLabel = t => (t.hw.includes("Intel") || t.hw.includes("AMD") ? "CPU · " : "Плата · ") + t.name;
 const parseCurve = s => s.trim().split(/\s+/).map(p => p.split(":").map(Number));
 const fmtCurve = pts => pts.map(([t, p]) => `${Math.round(t)}:${Math.round(p)}`).join(" ");
 
@@ -725,7 +724,7 @@ function pumpCard(f) {
       <div class="rpm"><b data-k="rpm">—</b><small>ОБ/МИН</small></div></div>
     <div class="fan-ctl"><div class="seg" data-k="mode"><button data-v="bios">BIOS</button><button data-v="curve">Скорость</button></div></div>
     <div class="fan-foot"><span></span><span class="err" data-k="err"></span></div>`;
-  const send = () => post({ type: "fan", id: f.id, mode: f.mode, sensor: f.sensor, curve: `0:${ctl.get()}` });
+  const send = () => post({ type: "fan", id: f.id, mode: f.mode, curve: `0:${ctl.get()}` });
   const ctl = percentCtl(50, pts.length === 1 ? pts[0][1] : pts[pts.length - 1][1], "постоянная скорость<br>не ниже 50 %", send);
   card.querySelector(".fan-foot").before(ctl);
   const setMode = m => {
@@ -744,18 +743,15 @@ function fanCard(f) {
   card.innerHTML = `
     <div class="fan-head">${ROTOR}<div><div class="name">${f.name}</div><div class="sub" data-k="duty">—</div></div>
       <div class="rpm"><b data-k="rpm">—</b><small>ОБ/МИН</small></div></div>
-    <div class="fan-ctl"><div class="seg" data-k="mode"><button data-v="bios">BIOS</button><button data-v="curve">Кривая</button><button data-v="pct">Процент</button></div><select data-k="sensor"></select></div>
+    <div class="fan-ctl"><div class="seg" data-k="mode"><button data-v="bios">BIOS</button><button data-v="curve">Кривая</button><button data-v="pct">Процент</button></div></div>
     <svg class="curve" viewBox="0 0 400 180" preserveAspectRatio="none"></svg>
     <div class="fan-foot"><span data-k="curve"></span><span class="err" data-k="err"></span></div>`;
-  const sel = card.querySelector("select");
-  for (const t of S.temps) { const o = el("option", null, tempLabel(t)); o.value = t.id; sel.append(o); }
-  sel.value = f.sensor;
   let pts = parseCurve(f.curve);
-  // "Процент" is a one-point curve for the app: fixed speed, still 100 % at 90 °C by the sensor above.
+  // "Процент" is a one-point curve for the app: fixed speed, still 100 % at 90 °C by the CPU temperature.
   let ui_mode = f.mode === "curve" && pts.length === 1 ? "pct" : f.mode;
   const pct = percentCtl(10, pts.length === 1 ? pts[0][1] : 50, "постоянная скорость<br>при 90 °C — 100 %", () => send());
   card.querySelector(".curve").after(pct);
-  const send = () => post({ type: "fan", id: f.id, mode: f.mode, sensor: sel.value, curve: ui_mode === "pct" ? `0:${pct.get()}` : fmtCurve(pts) });
+  const send = () => post({ type: "fan", id: f.id, mode: f.mode, curve: ui_mode === "pct" ? `0:${pct.get()}` : fmtCurve(pts) });
   const setMode = m => {
     if (m === "curve" && pts.length === 1) { pts = parseCurve("35:35 55:50 70:75 80:100"); paint(); }
     ui_mode = m; f.mode = m === "bios" ? "bios" : "curve";
@@ -764,10 +760,8 @@ function fanCard(f) {
     card.querySelector(".curve").classList.toggle("dis", m !== "curve");
     pct.style.display = m === "pct" ? "" : "none";
     card.querySelector("[data-k=curve]").style.visibility = m === "pct" ? "hidden" : "";
-    sel.classList.toggle("dis", m === "bios");
   };
   card.querySelectorAll("[data-k=mode] button").forEach(b => b.onclick = () => { setMode(b.dataset.v); send(); });
-  sel.onchange = send;
 
   // curve editor: x = 20..100 °C, y = 0..100 %
   const svg = card.querySelector(".curve"), W = 400, H = 180, L = 30, R = 10, T = 12, B = 22;
