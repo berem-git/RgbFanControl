@@ -431,6 +431,7 @@
       <div class="card lcd-actions" id="lcdActions">
         <label class="primary">Добавить фото, GIF или видео<input type="file" id="lcdFile" accept="image/*,video/*" hidden></label>
         <div class="lcd-rot"><span>Поворот экрана</span><div class="seg" id="lcdRot"><button data-v="0">0°</button><button data-v="90">90°</button><button data-v="180">180°</button><button data-v="270">270°</button></div></div>
+        <button class="ghost" id="lcdColor" title="Самый заметный цвет картинки — на подсветку платы">Подсветка под картинку</button>
         <button class="ghost" id="lcdOff">Выключить — показать логотип</button>
         <div class="progress"><i id="lcdProgBar"></i><span id="lcdProgText"></span></div>
       </div>
@@ -901,6 +902,7 @@ async function playPreview(box, cur) {
     }
     mine.stop = () => { clearTimeout(mine.t); frames.forEach(f => URL.revokeObjectURL(f.url)); };
     if (mine !== anim) return mine.stop();
+    mine.urls = frames.map(f => f.url); // for "lighting to match the picture"
     if (frames.length < 2) return;
     await Promise.all(frames.map(f => { const im = new Image(); im.src = f.url; return im.decode().catch(() => {}); })); // no blank flashes
     const seq = cur.bounce && frames.length > 2 ? [...frames, ...frames.slice(1, -1).reverse()] : frames, i = box.querySelector("i");
@@ -909,6 +911,41 @@ async function playPreview(box, cur) {
     step();
   } catch { /* stays on the still thumbnail */ }
 }
+
+// Most eye-catching color of the frames: colorful pixels grouped by hue (20° steps), weighted by saturation × brightness;
+// the winning group's average, brightened to full (LEDs look washed out otherwise). Black-and-white picture → white.
+async function pickColor(urls) {
+  const cv = document.createElement("canvas"); cv.width = 48; cv.height = 36;
+  const g = cv.getContext("2d", { willReadFrequently: true }), groups = Array.from({ length: 18 }, () => [0, 0, 0, 0]);
+  const step = Math.max(1, Math.floor(urls.length / 8)); // ~8 frames spread over the animation
+  for (let f = 0; f < urls.length; f += step) {
+    const im = new Image(); im.src = urls[f];
+    try { await im.decode(); } catch { continue; }
+    g.drawImage(im, 0, 0, cv.width, cv.height);
+    const px = g.getImageData(0, 0, cv.width, cv.height).data;
+    for (let i = 0; i < px.length; i += 4) {
+      const [r, gr, b] = [px[i], px[i + 1], px[i + 2]], max = Math.max(r, gr, b), min = Math.min(r, gr, b);
+      const v = max / 255, s = max ? (max - min) / max : 0;
+      if (v < .3 || s < .35) continue; // dark or grey: says nothing about the palette
+      const h = max === r ? ((gr - b) / (max - min) + 6) % 6 : max === gr ? (b - r) / (max - min) + 2 : (r - gr) / (max - min) + 4;
+      const w = s * v, grp = groups[Math.floor(h * 3) % 18];
+      grp[0] += w; grp[1] += r * w; grp[2] += gr * w; grp[3] += b * w;
+    }
+  }
+  const [w, r, gr, b] = groups.reduce((a, x) => x[0] > a[0] ? x : a);
+  if (!w) return "#ffffff";
+  const k = 255 / Math.max(r / w, gr / w, b / w, 1);
+  return "#" + [r, gr, b].map(c => Math.round(c / w * k).toString(16).padStart(2, "0")).join("");
+}
+$("#lcdColor").onclick = async () => {
+  const cur = S.lcd?.items.find(i => i.id === S.lcd.current);
+  if (!cur) return toast("Сначала выбери картинку для экрана", true);
+  ui.color = await pickColor(anim.key?.replace(/~$/, "") === cur.id && anim.urls ? anim.urls : [cur.thumb]);
+  ui.rainbow = false;
+  if (!fxOf(ui.effect).hasColor) ui.effect = 1; // static
+  syncRgb();
+  $("#apply").onclick();
+};
 
 function renderLcd() {
   const L = S.lcd ?? { items: [] };
