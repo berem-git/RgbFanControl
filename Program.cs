@@ -103,6 +103,7 @@ static class Program
         var task = System.Xml.Linq.XDocument.Parse(Autostart.TaskXml(@"D:\R&D <x>\a.exe", @"PC\user"));
         Check(task.Descendants().First(x => x.Name.LocalName == "Command").Value == @"D:\R&D <x>\a.exe"
               && task.Descendants().First(x => x.Name.LocalName == "ExecutionTimeLimit").Value == "PT0S", "XML задания автозапуска");
+        Check(MainForm.PumpCurve("35:35 55:50 70:75 80:100") == "0:100" && MainForm.PumpCurve("0:75") == "0:75", "помпа: кривая пресета → 100 %");
         var sm = new Smoother(10_000);
         Check(sm.Add(0, 40) == 40 && sm.Add(2000, 40) == 40 && sm.Add(4000, 40) == 40 && sm.Add(6000, 40) == 40 && sm.Add(8000, 80) == 48
               && sm.Add(30_000, 80) == 80, "сглаживание температуры");

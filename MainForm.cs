@@ -315,19 +315,28 @@ sealed class MainForm : Form
         Toast("Настройки восстановлены из " + Path.GetFileName(dlg.FileName));
     }
 
-    /// <summary>Fans with a rule run on its curve, all others go back to BIOS.</summary>
-    void ApplyRules(FanRule[] rules)
+    /// <summary>Fans with a rule run on its curve, all others go back to BIOS. Profiles pass pump: false — only its own card sets the pump.</summary>
+    void ApplyRules(FanRule[] rules, bool pump = true)
     {
         foreach (var f in fans)
         {
+            if (!pump && IsPump(f.Control)) continue;
             f.Error = null;
             if (rules.FirstOrDefault(r => r.Control == f.Control.Identifier.ToString()) is { } rule)
             {
                 f.Mode = "curve";
-                f.Curve = rule.Curve;
+                f.Curve = IsPump(f.Control) ? PumpCurve(rule.Curve) : rule.Curve;
             }
             else f.Mode = "bios";
         }
+    }
+
+    // The pump card only knows one fixed speed. A curve left from an old preset (35 % at idle → held at 50 %) while the card
+    // shows the last point is exactly the "100 % on screen, 50 % for real" bug: such a curve becomes a fixed 100 %.
+    internal static string PumpCurve(string curve)
+    {
+        try { return Curve.Parse(curve).Length > 1 ? "0:100" : curve; }
+        catch (FormatException) { return curve; } // Tick reports it and leaves the pump to BIOS
     }
 
     FanRule[] CurrentRules() =>
@@ -335,12 +344,12 @@ sealed class MainForm : Form
 
     void ApplyPreset(string id)
     {
-        if (profiles.FirstOrDefault(p => p.Id == id) is { } mine) ApplyRules(mine.Fans);
+        if (profiles.FirstOrDefault(p => p.Id == id) is { } mine) ApplyRules(mine.Fans, pump: false);
         else
         {
             var p = Presets.FirstOrDefault(p => p.Id == id);
             if (p.Id is null) throw new Exception("нет такого профиля");
-            foreach (var f in fans)
+            foreach (var f in fans.Where(f => !IsPump(f.Control)))
             {
                 var curve = p.Curve(f.Control.Index);
                 f.Mode = curve is null ? "bios" : "curve";
