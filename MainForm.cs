@@ -1,0 +1,750 @@
+using System.Runtime.InteropServices;
+using System.Security.Principal;
+using System.Text.Json;
+using LibreHardwareMonitor.Hardware;
+using Microsoft.Web.WebView2.Core;
+using Microsoft.Web.WebView2.WinForms;
+
+/// <summary>Window + tray. Hardware lives here; the look lives in wwwroot/index.html (WebView2).</summary>
+sealed class MainForm : Form
+{
+    const float PanicTemp = 90; // at or above this, every curve-controlled fan goes to 100 %
+    const float PumpMin = 50;   // a water pump must never run slow, whatever the preset or curve says
+    static bool IsPump(ISensor control) => control.Name.Contains("Pump", StringComparison.OrdinalIgnoreCase);
+    static readonly string ConfigPath = Path.Combine(AppContext.BaseDirectory, "config.json");
+    static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web) { WriteIndented = true };
+
+    // Built-in presets; the user's own saved profiles come on top of these (Config.Profiles).
+    static readonly (string Id, string Name, string Hint, Func<int, string?> Curve)[] Presets =
+    [
+        ("silent", "Тихий", "Почти не слышно", _ => "40:25 60:35 75:60 85:100"),
+        ("balance", "Баланс", "Тихо в простое, бодро в нагрузке", _ => "35:35 55:50 70:75 80:100"),
+        ("max", "Максимум", "Все кулеры на 100 %", _ => "0:100"),
+        ("bios", "BIOS", "Управляет сама плата", _ => null),
+    ];
+
+    sealed class Fan
+    {
+        public required ISensor Control;
+        public ISensor? Rpm;
+        public string Mode = "bios"; // "bios" | "curve"
+        public string Sensor = "";
+        public string Curve = "40:30 60:45 75:70 85:100";
+        public string? Error;
+    }
+
+    // GPU stays out on purpose: it is tuned in MSI Afterburner, this app must never touch it.
+    readonly Computer pc = new() { IsMotherboardEnabled = true, IsCpuEnabled = true, IsGpuEnabled = false };
+    WebView2? web; // only while the window is open: in the tray it is unloaded (~400 MB of browser processes)
+    readonly System.Windows.Forms.Timer timer = new() { Interval = 2000 };
+    readonly NotifyIcon tray = new() { Text = "RgbFanControl" };
+    readonly bool admin = new WindowsPrincipal(WindowsIdentity.GetCurrent()).IsInRole(WindowsBuiltInRole.Administrator);
+    readonly List<ISensor> temps = [];
+    readonly List<Fan> fans = [];
+    string? preset;
+    RgbState? rgb, rgbPrev;
+    List<FanProfile> profiles = [];
+    LcdPlayer? lcd;
+    List<LcdItem> lcdItems = [];
+    string? lcdStart; // what the screen showed last time
+    int lcdRotation;
+    readonly List<(byte[] Jpeg, int DelayMs)> lcdUpload = []; // frames of a file being added, sent one by one from the UI
+    string? fatal;  // set once fan control has been stopped for good
+    string? notice; // one-time message for the UI
+    bool exiting;
+
+    readonly bool startHidden;
+    bool autostart = true; // on unless the user turned it off
+
+    NightMode night = new();
+    bool nightActive;
+    FanRule[] dayRules = [];
+    string? dayPreset, dayLcd; // what night mode replaced, put back in the morning
+    TempRgb tempRgb = new();
+    (byte, byte, byte)? liveColor; // last temperature color written to the board
+    byte[]? rgbBoot;               // board lighting at app start, for when no look was ever applied here
+    string? autoError;             // last night/temperature-color error, shown once
+    bool checking;                 // fan check running: Tick leaves the fans alone
+    object? fanCheck;              // last fan check results for the UI
+    Dictionary<string, int?> checkMin = []; // fan id → lowest % it still turns at (null = empty header), from the last full check
+
+    public MainForm(bool startHidden = false)
+    {
+        this.startHidden = startHidden;
+        if (startHidden) WindowState = FormWindowState.Minimized; // no flash at logon; OnShown hides it to the tray
+        Text = "RgbFanControl";
+        Size = new Size(1280, 860);
+        MinimumSize = new Size(1000, 680);
+        StartPosition = FormStartPosition.CenterScreen;
+        BackColor = Color.FromArgb(10, 11, 18);
+        var iconPath = Path.Combine(AppContext.BaseDirectory, "app.ico");
+        Icon = tray.Icon = File.Exists(iconPath) ? new Icon(iconPath) : SystemIcons.Application;
+
+        tray.ContextMenuStrip = new ContextMenuStrip { Renderer = new DarkMenu(), ShowImageMargin = false, ShowCheckMargin = true };
+        tray.ContextMenuStrip.Opening += (_, _) => BuildTrayMenu();
+        tray.DoubleClick += (_, _) => ShowFromTray();
+
+        LoadHardware();
+        BuildTrayMenu();
+        tray.Visible = true;
+        try { rgbBoot = MysticLight.Read(); } catch { /* no lighting controller: temperature color just won't work */ }
+        Directory.CreateDirectory(LcdPlayer.Dir);
+        lcd = new LcdPlayer(lcdStart, lcdItems.FirstOrDefault(i => i.Id == lcdStart)?.Bounce ?? false) { Rotation = lcdRotation };
+        lcd.Changed += () => { if (IsHandleCreated) BeginInvoke(SendInit); };
+        if (admin)
+            try { Autostart.Set(autostart); } // refresh every start: keeps the task pointing at this exe
+            catch (Exception e) { notice ??= e.Message; }
+        timer.Tick += (_, _) => Tick();
+        timer.Start();
+        if (!startHidden) LoadWeb();
+    }
+
+    protected override void OnShown(EventArgs e)
+    {
+        base.OnShown(e);
+        if (startHidden) Hide();
+    }
+
+    protected override void OnVisibleChanged(EventArgs e)
+    {
+        base.OnVisibleChanged(e);
+        if (!Visible && web is not null && !exiting) BeginInvoke(UnloadWeb);
+    }
+
+    void LoadWeb()
+    {
+        if (web is not null) return;
+        web = new WebView2 { Dock = DockStyle.Fill, DefaultBackgroundColor = Color.FromArgb(10, 11, 18) };
+        Controls.Add(web);
+        InitWeb(web);
+    }
+
+    void UnloadWeb()
+    {
+        if (web is null || Visible) return;
+        Controls.Remove(web);
+        web.Dispose(); // closes the browser processes; the next "Открыть" starts them again
+        web = null;
+    }
+
+    /// <summary>Right-click menu: open, every fan profile (one click to switch), exit.</summary>
+    void BuildTrayMenu()
+    {
+        var items = tray.ContextMenuStrip!.Items;
+        items.Clear();
+        items.Add("Открыть", null, (_, _) => ShowFromTray());
+        items.Add(new ToolStripSeparator());
+        foreach (var (id, name) in Presets.Where(p => p.Id != "bios").Select(p => (p.Id, p.Name)).Concat(profiles.Select(p => (p.Id, p.Name))))
+            items.Add(new ToolStripMenuItem(name, null, (_, _) => TrayPreset(id)) { Checked = preset == id });
+        items.Add(new ToolStripSeparator());
+        items.Add("Выход (кулеры вернутся BIOS)", null, (_, _) => { exiting = true; Close(); });
+    }
+
+    void TrayPreset(string id)
+    {
+        try
+        {
+            ApplyPreset(id);
+            SendInit();
+            Tick();
+            tray.ShowBalloonTip(1500, "RgbFanControl", "Профиль: " + PresetName(id), ToolTipIcon.None);
+        }
+        catch (Exception e) { tray.ShowBalloonTip(3000, "RgbFanControl", e.Message, ToolTipIcon.Error); }
+    }
+
+    sealed class DarkMenu() : ToolStripProfessionalRenderer(new DarkColors())
+    {
+        protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e) { e.TextColor = Color.FromArgb(232, 234, 245); base.OnRenderItemText(e); }
+        protected override void OnRenderItemCheck(ToolStripItemImageRenderEventArgs e)
+        {
+            var r = e.ImageRectangle; r.Inflate(-4, -4);
+            using var b = new SolidBrush(Color.FromArgb(166, 77, 255));
+            e.Graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            e.Graphics.FillEllipse(b, r.X + r.Width / 4f, r.Y + r.Height / 4f, r.Width / 2f, r.Height / 2f);
+        }
+    }
+
+    sealed class DarkColors : ProfessionalColorTable
+    {
+        static readonly Color Bg = Color.FromArgb(22, 24, 34), Hover = Color.FromArgb(48, 40, 72), Line = Color.FromArgb(45, 48, 62);
+        public override Color ToolStripDropDownBackground => Bg;
+        public override Color ImageMarginGradientBegin => Bg;
+        public override Color ImageMarginGradientMiddle => Bg;
+        public override Color ImageMarginGradientEnd => Bg;
+        public override Color MenuBorder => Line;
+        public override Color MenuItemBorder => Hover;
+        public override Color MenuItemSelected => Hover;
+        public override Color SeparatorDark => Line;
+        public override Color SeparatorLight => Bg;
+        public override Color CheckBackground => Bg;
+        public override Color CheckSelectedBackground => Hover;
+        public override Color CheckPressedBackground => Hover;
+    }
+
+    protected override void OnHandleCreated(EventArgs e)
+    {
+        base.OnHandleCreated(e);
+        int on = 1, caption = 0x00120B0A; // COLORREF of #0A0B12
+        DwmSetWindowAttribute(Handle, 20, ref on, 4);      // dark title bar
+        DwmSetWindowAttribute(Handle, 35, ref caption, 4); // caption color = app background
+    }
+
+    [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int value, int size);
+
+    async void InitWeb(WebView2 web)
+    {
+        try
+        {
+            var env = await CoreWebView2Environment.CreateAsync(null, Path.Combine(AppContext.BaseDirectory, "WebView2Data"));
+            await web.EnsureCoreWebView2Async(env);
+            if (web != this.web) return; // hidden again while starting
+            var cw = web.CoreWebView2;
+            cw.Settings.AreDefaultContextMenusEnabled = false;
+            cw.Settings.IsStatusBarEnabled = false;
+            cw.Settings.IsZoomControlEnabled = false;
+            cw.Settings.AreBrowserAcceleratorKeysEnabled = false;
+#if !DEBUG
+            cw.Settings.AreDevToolsEnabled = false;
+#endif
+            cw.SetVirtualHostNameToFolderMapping("app.local", Path.Combine(AppContext.BaseDirectory, "wwwroot"), CoreWebView2HostResourceAccessKind.DenyCors);
+            cw.SetVirtualHostNameToFolderMapping("lcd.local", LcdPlayer.Dir, CoreWebView2HostResourceAccessKind.Allow); // thumbnails
+            cw.WebMessageReceived += (_, e) => OnMessage(e.WebMessageAsJson);
+            cw.Navigate("https://app.local/index.html");
+        }
+        catch (Exception e)
+        {
+            if (web == this.web) MessageBox.Show("Не удалось запустить интерфейс (WebView2): " + e.Message, "RgbFanControl");
+        }
+    }
+
+    void LoadHardware()
+    {
+        pc.Open();
+        foreach (var h in AllHardware()) h.Update();
+        var sensors = AllHardware().SelectMany(h => h.Sensors).ToList();
+
+        // Per-core temps are noise for a fan curve; package / max / board sensors are what matter.
+        // Board inputs with no thermistor attached read about -40 °C (e.g. "PCIe x1", "M2 #1"): not real sensors.
+        temps.AddRange(sensors.Where(s => s.SensorType == SensorType.Temperature
+                                          && !s.Name.Contains("Distance to TjMax") && !s.Name.Contains("Core #")
+                                          && !(s.Value <= -20)));
+        var cpu = temps.FirstOrDefault(s => s.Name == "CPU Package") ?? temps.FirstOrDefault();
+
+        foreach (var c in sensors.Where(s => s.SensorType == SensorType.Control && s.Control is not null))
+            fans.Add(new Fan
+            {
+                Control = c,
+                Rpm = c.Hardware.Sensors.FirstOrDefault(s => s.SensorType == SensorType.Fan && s.Index == c.Index),
+                Sensor = cpu?.Identifier.ToString() ?? "",
+            });
+
+        Config? saved = null;
+        try { if (File.Exists(ConfigPath)) saved = JsonSerializer.Deserialize<Config>(File.ReadAllText(ConfigPath), Json); }
+        catch (Exception e) { notice = "config.json не читается, включил «Баланс»: " + e.Message; }
+
+        if (saved is null) { ApplyPreset("balance"); return; } // first run
+
+        if (saved.IntervalMs >= 500) timer.Interval = saved.IntervalMs;
+        preset = saved.Preset;
+        (rgb, rgbPrev) = (saved.Rgb, saved.RgbPrev);
+        profiles = [.. saved.Profiles ?? []];
+        lcdItems = [.. (saved.LcdItems ?? []).Where(i => File.Exists(Path.Combine(LcdPlayer.Dir, i.Id + ".zt")))];
+        lcdStart = lcdItems.Any(i => i.Id == saved.LcdMedia) ? saved.LcdMedia : null;
+        lcdRotation = saved.LcdRotation is 90 or 180 or 270 ? saved.LcdRotation : 0;
+        autostart = saved.Autostart;
+        night = saved.Night ?? new();
+        tempRgb = saved.TempColor ?? new();
+        ApplyRules(saved.Fans);
+    }
+
+    /// <summary>Fans with a rule run on its curve, all others go back to BIOS.</summary>
+    void ApplyRules(FanRule[] rules)
+    {
+        foreach (var f in fans)
+        {
+            f.Error = null;
+            if (rules.FirstOrDefault(r => r.Control == f.Control.Identifier.ToString()) is { } rule)
+            {
+                f.Mode = "curve";
+                f.Curve = rule.Curve;
+                if (temps.Any(t => t.Identifier.ToString() == rule.Sensor)) f.Sensor = rule.Sensor;
+            }
+            else f.Mode = "bios";
+        }
+    }
+
+    FanRule[] CurrentRules() =>
+        [.. fans.Where(f => f.Mode == "curve").Select(f => new FanRule(f.Control.Identifier.ToString(), f.Sensor, f.Curve))];
+
+    void ApplyPreset(string id)
+    {
+        if (profiles.FirstOrDefault(p => p.Id == id) is { } mine) ApplyRules(mine.Fans);
+        else
+        {
+            var p = Presets.FirstOrDefault(p => p.Id == id);
+            if (p.Id is null) throw new Exception("нет такого профиля");
+            foreach (var f in fans)
+            {
+                var curve = p.Curve(f.Control.Index);
+                f.Mode = curve is null ? "bios" : "curve";
+                if (curve is not null) f.Curve = curve;
+                f.Error = null;
+            }
+        }
+        preset = id;
+        Save();
+    }
+
+    string PresetName(string? id) =>
+        profiles.FirstOrDefault(p => p.Id == id)?.Name ?? Presets.FirstOrDefault(p => p.Id == id).Name ?? "свои настройки";
+
+    void Tick()
+    {
+        try
+        {
+            foreach (var h in AllHardware()) h.Update();
+            foreach (var f in fans)
+            {
+                if (fatal is not null || checking) break; // stopped: only report, never drive the fans again; or the fan check has them
+                if (f.Mode == "curve")
+                {
+                    try
+                    {
+                        var curve = Curve.Parse(f.Curve);
+                        float? t = temps.FirstOrDefault(s => s.Identifier.ToString() == f.Sensor)?.Value;
+                        var pct = t is not float tv || float.IsNaN(tv) || tv >= PanicTemp ? 100 : Curve.Interp(curve, tv);
+                        f.Control.Control.SetSoftware(IsPump(f.Control) ? Math.Max(pct, PumpMin) : pct);
+                        f.Error = null;
+                        continue;
+                    }
+                    catch (FormatException e) { f.Error = e.Message + " — пока управляет BIOS"; }
+                }
+                if (f.Control.Control.ControlMode == ControlMode.Software) f.Control.Control.SetDefault();
+            }
+        }
+        catch (Exception e)
+        {
+            // Anything unexpected: hand all fans back to BIOS and stop, rather than leave them at a stale speed.
+            timer.Stop();
+            RestoreBios();
+            fatal = "Ошибка, кулеры возвращены BIOS, управление остановлено: " + e.Message;
+        }
+        // Separate from the fan safety above: a lighting error must not stop fan control.
+        try { NightCheck(); TempColorTick(); autoError = null; }
+        catch (Exception e)
+        {
+            if (autoError != e.Message) Toast("Расписание / цвет от температуры: " + e.Message, error: true);
+            autoError = e.Message;
+        }
+        Send(new
+        {
+            type = "tick",
+            fatal,
+            temps = temps.Select(s => new { id = s.Identifier.ToString(), value = s.Value }),
+            fans = fans.Select(f => new
+            {
+                id = f.Control.Identifier.ToString(),
+                rpm = f.Rpm?.Value,
+                duty = f.Control.Value,
+                temp = temps.FirstOrDefault(s => s.Identifier.ToString() == f.Sensor)?.Value,
+                error = f.Error,
+            }),
+        });
+    }
+
+    void SendInit() => Send(new
+    {
+        type = "init",
+        admin,
+        autostart,
+        night,
+        nightActive,
+        tempRgb,
+        fanCheck,
+        canSaveCheck = checkMin.Count > 0,
+        checking,
+        preset,
+        rgb,
+        board = "MEG Z790 ACE",
+        effects = MysticLight.Effects.Select(e => new { name = e.Name, code = e.Code, hasColor = e.HasColor, hasRainbow = e.HasRainbow, hasSpeed = e.HasSpeed }),
+        presets = Presets.Select(p => new { id = p.Id, name = p.Name, hint = p.Hint, user = false })
+            .Concat(profiles.Select(p => new { id = p.Id, name = p.Name, hint = $"Свой · {p.Fans.Length} по кривой", user = true })),
+        temps = temps.Select(s => new { id = s.Identifier.ToString(), name = s.Name, hw = s.Hardware.Name }),
+        fans = fans.Select(f => new { id = f.Control.Identifier.ToString(), name = f.Control.Name, mode = f.Mode, sensor = f.Sensor, curve = f.Curve, pump = IsPump(f.Control) }),
+        lcd = new
+        {
+            connected = lcd?.Size is not null,
+            width = lcd?.Size?.W ?? 0,
+            height = lcd?.Size?.H ?? 0,
+            error = lcd?.Error,
+            current = lcd?.Current,
+            rotation = lcd?.Rotation ?? 0,
+            items = lcdItems.Select(i => new { id = i.Id, name = i.Name, bounce = i.Bounce, thumb = $"https://lcd.local/{i.Id}.png" }),
+        },
+    });
+
+    LcdItem LcdFind(JsonElement m) => lcdItems.FirstOrDefault(i => i.Id == m.GetProperty("id").GetString()) ?? throw new Exception("нет такого файла");
+
+    void OnMessage(string json)
+    {
+        try
+        {
+            var m = JsonDocument.Parse(json).RootElement;
+            switch (m.GetProperty("type").GetString())
+            {
+                case "ready":
+                    SendInit();
+                    Tick();
+                    if (notice is not null) Toast(notice, error: true);
+                    notice = null;
+                    break;
+
+                case "rgb":
+                    var fx = MysticLight.Effects.First(e => e.Code == m.GetProperty("effect").GetByte());
+                    var color = ColorTranslator.FromHtml(m.GetProperty("color").GetString()!);
+                    var state = new RgbState(fx.Code, m.GetProperty("speed").GetInt32(), m.GetProperty("brightness").GetInt32(),
+                                             $"#{color.R:X2}{color.G:X2}{color.B:X2}", m.GetProperty("rainbow").GetBoolean());
+                    MysticLight.Apply(fx, state.Speed, state.Brightness, (color.R, color.G, color.B), state.Rainbow);
+                    (rgbPrev, rgb) = (rgb, state);
+                    var wasTemp = tempRgb.Enabled;
+                    tempRgb = tempRgb with { Enabled = false }; // a chosen effect wins over the temperature color
+                    Save();
+                    if (wasTemp) SendInit();
+                    Toast($"Подсветка: {fx.Name}" + (wasTemp ? " · цвет от температуры выключен" : ""));
+                    break;
+
+                case "tempRgb":
+                    int lo = m.GetProperty("min").GetInt32(), hi = m.GetProperty("max").GetInt32();
+                    if (lo < 0 || hi > 110 || hi - lo < 5) throw new FormatException("температуры: от 0 до 110 °C, разница не меньше 5");
+                    tempRgb = new TempRgb(m.GetProperty("enabled").GetBoolean(), lo, hi);
+                    liveColor = null;
+                    if (tempRgb.Enabled) TempColorTick();
+                    else if (!(nightActive && night.RgbOff)) RestoreRgbLook();
+                    Save(); SendInit();
+                    Toast(tempRgb.Enabled ? $"Цвет от температуры: синий {lo} °C → красный {hi} °C" : "Цвет от температуры выключен");
+                    break;
+
+                case "night":
+                    string from = m.GetProperty("from").GetString() ?? "", to = m.GetProperty("to").GetString() ?? "";
+                    if (!TimeOnly.TryParseExact(from, "HH:mm", out _) || !TimeOnly.TryParseExact(to, "HH:mm", out _) || from == to)
+                        throw new FormatException("время: ЧЧ:ММ, начало и конец разные");
+                    var np = m.GetProperty("preset").GetString() ?? "";
+                    if (!Presets.Any(p => p.Id == np) && !profiles.Any(p => p.Id == np)) throw new FormatException("нет такого профиля");
+                    var wasNight = nightActive;
+                    if (wasNight) { night = night with { Enabled = false }; NightCheck(); } // leave night with the old settings first
+                    night = new NightMode(m.GetProperty("enabled").GetBoolean(), from, to, np, m.GetProperty("rgbOff").GetBoolean(), m.GetProperty("lcdOff").GetBoolean());
+                    NightCheck();
+                    Save(); SendInit();
+                    Toast(!night.Enabled ? "Ночной режим выключен" : nightActive ? "Ночной режим включён — уже ночь" : $"Ночной режим: {from}–{to}");
+                    break;
+
+                case "fanCheck":
+                    FanCheck();
+                    break;
+
+                case "rgbUndo":
+                    MysticLight.Undo();
+                    (rgb, rgbPrev) = (rgbPrev, rgb); // pressing it again goes forward again
+                    Save();
+                    SendInit();
+                    Toast("Вернул предыдущую подсветку");
+                    break;
+
+                case "preset":
+                    ApplyPreset(m.GetProperty("id").GetString()!);
+                    SendInit();
+                    Tick();
+                    Toast("Профиль: " + PresetName(preset));
+                    break;
+
+                case "saveProfile":
+                    SaveProfile(m.GetProperty("name").GetString() ?? "", CurrentRules());
+                    break;
+
+                // Quiet curve, but each fan never below the lowest % it turned at in the check (+5 % to start reliably).
+                // Empty headers stay on BIOS; the pump keeps its own setting.
+                case "saveCheckProfile":
+                    if (checkMin.Count == 0) throw new Exception("сначала проведи проверку кулеров до конца");
+                    const string quiet = "40:25 60:35 75:60 85:100";
+                    FanRule[] rules = [.. fans.SelectMany(f =>
+                    {
+                        var fid = f.Control.Identifier.ToString();
+                        if (IsPump(f.Control)) return f.Mode == "curve" ? [new FanRule(fid, f.Sensor, f.Curve)] : Array.Empty<FanRule>();
+                        return checkMin.GetValueOrDefault(fid) is int min ? [new FanRule(fid, f.Sensor, Curve.Floor(quiet, min + 5))] : [];
+                    })];
+                    SaveProfile("Тихий по проверке", rules);
+                    break;
+
+                case "deleteProfile":
+                    var id = m.GetProperty("id").GetString();
+                    var gone = profiles.FirstOrDefault(p => p.Id == id) ?? throw new Exception("нет такого профиля");
+                    profiles.Remove(gone);
+                    if (preset == id) preset = null; // the fans keep running as they are
+                    Save();
+                    SendInit();
+                    Toast("Удалён профиль: " + gone.Name);
+                    break;
+
+                case "fan":
+                    var fan = fans.First(f => f.Control.Identifier.ToString() == m.GetProperty("id").GetString());
+                    var mode = m.GetProperty("mode").GetString() == "curve" ? "curve" : "bios";
+                    var curve = Curve.Format(Curve.Parse(m.GetProperty("curve").GetString() ?? "")); // throws on bad input
+                    var sensor = m.GetProperty("sensor").GetString() ?? "";
+                    if (!temps.Any(t => t.Identifier.ToString() == sensor)) throw new FormatException("нет такого датчика");
+                    (fan.Mode, fan.Curve, fan.Sensor, preset) = (mode, curve, sensor, null);
+                    Save();
+                    Tick();
+                    break;
+
+                case "lcdPlay":
+                    var item = LcdFind(m);
+                    lcd!.Play(item.Id, item.Bounce);
+                    Save(); SendInit();
+                    Toast("На экране: " + item.Name);
+                    break;
+
+                case "lcdBounce":
+                    var bi = LcdFind(m);
+                    var nb = bi with { Bounce = m.GetProperty("on").GetBoolean() };
+                    lcdItems[lcdItems.IndexOf(bi)] = nb;
+                    if (lcd!.Current == nb.Id) lcd.Play(nb.Id, nb.Bounce);
+                    Save(); SendInit();
+                    Toast(nb.Bounce ? "Туда-обратно: 0 → 100 → 0" : "По кругу: 0 → 100, 0 → 100");
+                    break;
+
+                case "lcdOff":
+                    lcd!.Play(null);
+                    Save(); SendInit();
+                    Toast("Экран: логотип водянки");
+                    break;
+
+                case "lcdDelete":
+                    var del = LcdFind(m);
+                    if (lcd!.Current == del.Id) lcd.Play(null);
+                    lcdItems.Remove(del);
+                    foreach (var ext in new[] { ".zt", ".png" }) File.Delete(Path.Combine(LcdPlayer.Dir, del.Id + ext));
+                    Save(); SendInit();
+                    Toast("Удалено: " + del.Name);
+                    break;
+
+                case "autostart":
+                    var on = m.GetProperty("on").GetBoolean();
+                    Autostart.Set(on);
+                    autostart = on;
+                    Save(); SendInit();
+                    Toast(on ? "Запуск вместе с Windows включён" : "Автозапуск выключен");
+                    break;
+
+                case "lcdRotate":
+                    var deg = m.GetProperty("deg").GetInt32();
+                    if (deg is not (0 or 90 or 180 or 270)) throw new FormatException("поворот: 0, 90, 180 или 270");
+                    lcd!.Rotation = deg;
+                    Save(); SendInit();
+                    Toast($"Поворот экрана: {deg}°");
+                    break;
+
+                // A new photo / GIF / video: the UI decodes it to JPEG frames at the screen size and sends them here one by one.
+                case "lcdBegin":
+                    lcdUpload.Clear();
+                    break;
+
+                case "lcdFrame":
+                    var jpeg = m.GetProperty("jpeg").GetBytesFromBase64();
+                    if (jpeg.Length is < 4 or > 450_000 || jpeg[0] != 0xFF || jpeg[1] != 0xD8) throw new FormatException("кадр не JPEG или больше 450 КБ");
+                    if (lcdUpload.Count >= 3000) throw new FormatException("больше 3000 кадров — возьми ролик покороче");
+                    lcdUpload.Add((jpeg, Math.Clamp(m.GetProperty("delay").GetInt32(), 10, 10_000)));
+                    break;
+
+                case "lcdEnd":
+                    if (lcdUpload.Count == 0) throw new Exception("нет кадров");
+                    var title = (m.GetProperty("name").GetString() ?? "").Trim();
+                    var newId = "m" + DateTime.Now.Ticks;
+                    Zt.Write(Path.Combine(LcdPlayer.Dir, newId + ".zt"), lcdUpload);
+                    File.WriteAllBytes(Path.Combine(LcdPlayer.Dir, newId + ".png"), m.GetProperty("thumb").GetBytesFromBase64());
+                    lcdUpload.Clear();
+                    lcdItems.Add(new LcdItem(newId, title.Length is > 0 and <= 60 ? title : "Без названия"));
+                    lcd!.Play(newId);
+                    Save(); SendInit();
+                    Toast("Добавлено и включено на экране");
+                    break;
+            }
+        }
+        catch (Exception e)
+        {
+            Toast(e.Message, error: true);
+        }
+    }
+
+    void Save()
+    {
+        // At night the config keeps the day state, so a restart in the morning doesn't wake up in night mode.
+        var (rules, pre, screen) = nightActive ? (dayRules, dayPreset, dayLcd) : (CurrentRules(), preset, lcd?.Current);
+        File.WriteAllText(ConfigPath, JsonSerializer.Serialize(new Config(timer.Interval, rules, pre, rgb, [.. profiles], rgbPrev,
+            [.. lcdItems], screen, lcd?.Rotation ?? 0, autostart, night, tempRgb), Json));
+    }
+
+    /// <summary>Same name = overwrite, so a profile can be updated after tweaking curves. Applies it right away.</summary>
+    void SaveProfile(string name, FanRule[] rules)
+    {
+        name = name.Trim();
+        if (name.Length is 0 or > 40) throw new FormatException("имя профиля: от 1 до 40 символов");
+        var existing = profiles.FirstOrDefault(p => p.Name.Equals(name, StringComparison.CurrentCultureIgnoreCase));
+        var saved = new FanProfile(existing?.Id ?? "u" + DateTime.Now.Ticks, name, rules);
+        if (existing is null) profiles.Add(saved);
+        else profiles[profiles.IndexOf(existing)] = saved;
+        ApplyPreset(saved.Id); // saves the config too
+        SendInit();
+        Tick();
+        Toast((existing is null ? "Сохранён профиль: " : "Обновлён профиль: ") + name);
+    }
+
+    float? CpuTemp() => (temps.FirstOrDefault(s => s.Name == "CPU Package") ?? temps.FirstOrDefault())?.Value;
+
+    static (byte, byte, byte) Hex(string c) { var x = ColorTranslator.FromHtml(c); return (x.R, x.G, x.B); }
+
+    /// <summary>Night on/off by the clock: swaps in the night preset, lighting off, screen logo; puts the day back after.</summary>
+    void NightCheck()
+    {
+        bool want = night.Enabled && Auto.IsNight(TimeOnly.FromDateTime(DateTime.Now), TimeOnly.Parse(night.From), TimeOnly.Parse(night.To));
+        if (want == nightActive) return;
+        if (want)
+        {
+            (dayRules, dayPreset, dayLcd) = (CurrentRules(), preset, lcd?.Current);
+            nightActive = true;
+            if (Presets.Any(p => p.Id == night.Preset) || profiles.Any(p => p.Id == night.Preset)) ApplyPreset(night.Preset);
+            if (night.LcdOff) lcd?.Play(null);
+            if (night.RgbOff) MysticLight.ApplyLive(MysticLight.Fx(0), 1, 0, (0, 0, 0), false);
+        }
+        else
+        {
+            nightActive = false;
+            ApplyRules(dayRules);
+            preset = dayPreset;
+            if (night.LcdOff && dayLcd is not null) lcd?.Play(dayLcd, lcdItems.FirstOrDefault(i => i.Id == dayLcd)?.Bounce ?? false);
+            Save();
+            if (night.RgbOff) RestoreRgbLook();
+        }
+        SendInit();
+    }
+
+    /// <summary>Back to the user's own lighting (or the temperature color, which the next tick paints).</summary>
+    void RestoreRgbLook()
+    {
+        liveColor = null;
+        if (tempRgb.Enabled && !(nightActive && night.RgbOff)) { TempColorTick(); return; }
+        if (rgb is { } s) MysticLight.ApplyLive(MysticLight.Fx(s.Effect), s.Speed, s.Brightness, Hex(s.Color), s.Rainbow);
+        else if (rgbBoot is not null) MysticLight.WriteLive(rgbBoot);
+    }
+
+    void TempColorTick()
+    {
+        if (!tempRgb.Enabled || (nightActive && night.RgbOff) || CpuTemp() is not float t || float.IsNaN(t)) return;
+        var c = Auto.TempColor(t, tempRgb.Min, tempRgb.Max);
+        if (c == liveColor) return;
+        MysticLight.ApplyLive(MysticLight.Fx(1), 1, 10, c, false);
+        liveColor = c;
+    }
+
+    /// <summary>
+    /// Every fan except the pump goes 100 → 0 % in steps; at each step its RPM is read after it settles.
+    /// Shows which headers are empty, the lowest % a fan still turns at, and whether it stops at 0 %.
+    /// </summary>
+    async void FanCheck()
+    {
+        if (checking || fatal is not null) return;
+        checking = true;
+        int[] steps = [100, 70, 50, 35, 25, 15, 10, 5, 0];
+        var targets = fans.Where(f => !IsPump(f.Control)).ToList();
+        var seen = targets.ToDictionary(f => f, _ => new List<(int Duty, float Rpm)>());
+        string? abort = null;
+        try
+        {
+            for (int i = 0; i < steps.Length && abort is null; i++)
+            {
+                foreach (var f in targets) f.Control.Control.SetSoftware(steps[i]);
+                Send(new { type = "fanCheck", step = i + 1, of = steps.Length, duty = steps[i] });
+                await Task.Delay(i == 0 ? 8000 : 6000); // let the fans spin up / down
+                foreach (var h in AllHardware()) h.Update();
+                if (CpuTemp() >= 80) abort = "процессор нагрелся до 80 °C — проверку прервал";
+                foreach (var f in targets) seen[f].Add((steps[i], f.Rpm?.Value ?? 0));
+            }
+        }
+        catch (Exception e) { abort = e.Message; }
+        finally { checking = false; Tick(); } // curves / BIOS take over again right away
+
+        const float Spinning = 150; // RPM below this = standing (sensors read a little noise)
+        checkMin = abort is not null ? [] : targets.ToDictionary(f => f.Control.Identifier.ToString(), f =>
+        {
+            var r = seen[f];
+            var spinning = r.TakeWhile(x => x.Rpm >= Spinning).ToList();
+            return r.FirstOrDefault().Rpm < Spinning ? null : (int?)(spinning.Count > 0 ? spinning[^1].Duty : 100);
+        });
+        fanCheck = new
+        {
+            abort,
+            at = DateTime.Now.ToString("HH:mm"),
+            fans = targets.Select(f =>
+            {
+                var r = seen[f];
+                var max = r.FirstOrDefault().Rpm;
+                var spinning = r.TakeWhile(x => x.Rpm >= Spinning).ToList(); // from 100 % down until it first stops
+                return new
+                {
+                    id = f.Control.Identifier.ToString(),
+                    name = f.Control.Name,
+                    connected = max >= Spinning,
+                    maxRpm = Math.Round(max),
+                    minDuty = spinning.Count > 0 ? spinning[^1].Duty : (int?)null,
+                    stops = r.Count == steps.Length && r[^1].Rpm < Spinning,
+                };
+            }),
+        };
+        SendInit();
+        Toast(abort is null ? "Проверка кулеров готова" : "Проверка прервана: " + abort, error: abort is not null);
+    }
+
+    void Toast(string text, bool error = false) => Send(new { type = "toast", text, error });
+
+    void Send(object msg)
+    {
+        web?.CoreWebView2?.PostWebMessageAsJson(JsonSerializer.Serialize(msg, Json));
+    }
+
+    void RestoreBios()
+    {
+        foreach (var f in fans)
+            try { f.Control.Control.SetDefault(); } catch { /* keep restoring the rest */ }
+    }
+
+    void ShowFromTray()
+    {
+        LoadWeb();
+        Show();
+        WindowState = FormWindowState.Normal;
+        Activate();
+    }
+
+    protected override void OnFormClosing(FormClosingEventArgs e)
+    {
+        // The X button hides to tray so the curves keep running; shutdown, logoff and "Выход" really exit.
+        if (e.CloseReason == CloseReason.UserClosing && !exiting)
+        {
+            e.Cancel = true;
+            Hide();
+            return;
+        }
+        base.OnFormClosing(e);
+    }
+
+    protected override void OnFormClosed(FormClosedEventArgs e)
+    {
+        timer.Stop();
+        RestoreBios();
+        lcd?.Dispose(); // the screen goes back to its own logo
+        pc.Close();
+        tray.Visible = false;
+        base.OnFormClosed(e);
+    }
+
+    IEnumerable<IHardware> AllHardware() => pc.Hardware.SelectMany(h => h.SubHardware.Prepend(h));
+}

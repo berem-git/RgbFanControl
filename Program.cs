@@ -1,0 +1,170 @@
+using System.Globalization;
+
+static class Program
+{
+    [STAThread]
+    static int Main(string[] args)
+    {
+        if (args is ["--selftest"]) return SelfTest();
+        if (args is ["--lcdprobe", var zt]) return LcdProbe(zt);
+
+        // Two copies would fight over the same fans.
+        using var single = new Mutex(true, "RgbFanControl.SingleInstance", out var first);
+        var tray = args.Contains("--tray"); // started by Windows at logon: stay in the tray
+        if (!first)
+        {
+            if (!tray) MessageBox.Show("Программа уже запущена — она в трее.", "RgbFanControl");
+            return 1;
+        }
+
+        ApplicationConfiguration.Initialize();
+        Application.Run(new MainForm(startHidden: tray));
+        return 0;
+    }
+
+    /// <summary>Handshake with the AIO screen and play a .zt for 6 s: dev check on real hardware.</summary>
+    static int LcdProbe(string zt)
+    {
+        using var lcd = ThermalrightLcd.Open();
+        if (lcd is null) { Console.WriteLine("экран не найден"); return 1; }
+        Console.WriteLine($"PM={lcd.Pm} SUB={lcd.Sub} {lcd.Width}x{lcd.Height} jpeg={lcd.Jpeg}");
+        var frames = Zt.Read(zt);
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        for (int i = 0; sw.ElapsedMilliseconds < 6000; i = (i + 1) % frames.Length)
+        {
+            lcd.Write(lcd.Frame(frames[i].Jpeg));
+            Thread.Sleep(frames[i].DelayMs);
+        }
+        Console.WriteLine($"ok, {frames.Length} кадров");
+        return 0;
+    }
+
+    static int SelfTest()
+    {
+        void Check(bool ok, string what) { if (!ok) throw new Exception("selftest: " + what); }
+        static bool Throws(Action a) { try { a(); return false; } catch { return true; } }
+
+        var curve = Curve.Parse("30:25 50:35 70:60 85:100");
+        Check(Curve.Interp(curve, 10) == 25, "ниже кривой");
+        Check(Curve.Interp(curve, 40) == 30, "между точками");
+        Check(Curve.Interp(curve, 70) == 60, "ровно в точке");
+        Check(Curve.Interp(curve, 99) == 100, "выше кривой");
+        Check(Curve.Format(curve) == "30:25 50:35 70:60 85:100", "формат");
+        Check(Curve.Interp(Curve.Parse("0:50"), 70) == 50, "одна точка = фикс. скорость");
+        Check(Throws(() => Curve.Parse("50:30 40:60")), "убывающая кривая");
+        Check(Throws(() => Curve.Parse("50:130")), "процент > 100");
+        Check(Throws(() => Curve.Parse("")), "пустая");
+        Check(Throws(() => Curve.Parse("50-30")), "мусор");
+        Effect Fx(string name) => MysticLight.Effects.Single(e => e.Name == name);
+        var p = new byte[MysticLight.ReportLen];
+        p[0] = MysticLight.ReportId;
+        p[74 + 4] = 0x28; p[74 + 8] = 0x81; // as the board had it
+        MysticLight.SetEffect(p, Fx("Статичный"), 2, 10, (255, 16, 0), rainbow: true);
+        Check(p[0] == 0x52, "report id не трогаем");
+        Check(p[1] == 1 && p[2] == 255 && p[3] == 16 && p[4] == 0 && p[5] == 0x29 && p[9] == 0x80, "статичный = то, что пишет MSI");
+        Check(p[53] == 1 && p[54] == 255 && p[62] == 0, "JRAINBOW3");
+        Check(p[74] == 0 && p[78] == 0x28 && p[82] == 0x81, "статичный не трогает onboard");
+
+        MysticLight.SetEffect(p, Fx("Радужная волна"), 0, 5, (1, 2, 3), rainbow: false);
+        Check(p[1] == 26 && p[5] == (5 << 2) && (p[9] & 0x80) == 0, "радужная волна: код, скорость, яркость, без своего цвета");
+        Check(p[74] == 26 && p[78] == (0x28 | 0x80) && p[82] == 0xB1, "синхронизация зон");
+
+        MysticLight.SetEffect(p, Fx("Дыхание"), 2, 10, (0, 0, 255), rainbow: true);
+        Check(p[1] == 2 && p[4] == 255 && p[5] == 0x2A && (p[9] & 0x80) != 0, "дыхание: радуги нет, свой цвет");
+        Check(p[74] == 2 && p[78] == 0x28 && p[82] == 0x81, "дыхание: onboard = эффект, синхронизация снята");
+
+        MysticLight.SetEffect(p, Fx("Выключено"), 1, 10, (9, 9, 9), rainbow: false);
+        Check(Enumerable.Range(0, 6).All(i => p[new[] { 1, 11, 21, 31, 42, 53 }[i]] == 0), "выключено");
+
+        // .zt: what we write must read back the same (TRCC stores end times, we store delays)
+        var tmp = Path.GetTempFileName();
+        Zt.Write(tmp, [([0xFF, 0xD8, 1], 40), ([0xFF, 0xD8, 2, 3], 1000)]);
+        var zt = Zt.Read(tmp); File.Delete(tmp);
+        Check(zt.Length == 2 && zt[0].DelayMs == 40 && zt[1].DelayMs == 1000 && zt[1].Jpeg.SequenceEqual(new byte[] { 0xFF, 0xD8, 2, 3 }), ".zt туда-обратно");
+        Check(Throws(() => { File.WriteAllBytes(tmp, [0xDC, 5, 0, 0, 0]); try { Zt.Read(tmp); } finally { File.Delete(tmp); } }), ".zt битый");
+        using (var bmp = new Bitmap(320, 240))
+        {
+            using (var g = Graphics.FromImage(bmp)) { g.Clear(Color.Blue); g.FillRectangle(Brushes.Red, 0, 0, 160, 240); }
+            var ms = new MemoryStream(); bmp.Save(ms, System.Drawing.Imaging.ImageFormat.Jpeg);
+            using var r = new Bitmap(new MemoryStream(LcdPlayer.Rotate(ms.ToArray(), 180, 320, 240)));
+            Check(r.Width == 320 && r.GetPixel(300, 120).R > 200 && r.GetPixel(20, 120).B > 200, "поворот 180°");
+        }
+        var task = System.Xml.Linq.XDocument.Parse(Autostart.TaskXml(@"D:\R&D <x>\a.exe", @"PC\user"));
+        Check(task.Descendants().First(x => x.Name.LocalName == "Command").Value == @"D:\R&D <x>\a.exe"
+              && task.Descendants().First(x => x.Name.LocalName == "ExecutionTimeLimit").Value == "PT0S", "XML задания автозапуска");
+        Check(Curve.Floor("40:25 60:35 75:60 85:100", 40) == "40:40 60:40 75:60 85:100", "кривая с минимумом");
+        TimeOnly T(string s) => TimeOnly.Parse(s);
+        Check(Auto.IsNight(T("23:30"), T("23:00"), T("08:00")) && Auto.IsNight(T("03:00"), T("23:00"), T("08:00"))
+              && !Auto.IsNight(T("08:00"), T("23:00"), T("08:00")) && !Auto.IsNight(T("12:00"), T("23:00"), T("08:00"))
+              && Auto.IsNight(T("14:00"), T("13:00"), T("15:00")) && !Auto.IsNight(T("16:00"), T("13:00"), T("15:00")), "ночь по расписанию");
+        Check(Auto.TempColor(30, 40, 85) is (_, _, 255) and var cold && cold.R < 100 && Auto.TempColor(95, 40, 85) == (255, 0, 0), "цвет от температуры");
+        Check(LcdPlayer.PingPong(new[] { 1, 2, 3, 4 }).SequenceEqual(new[] { 1, 2, 3, 4, 3, 2 }) && LcdPlayer.PingPong(new[] { 1, 2 }).Length == 2, "туда-обратно");
+        Check(ThermalrightLcd.Resolution(5, 1) == (320, 240) && ThermalrightLcd.Resolution(99, 0) == (480, 480), "разрешение экрана");
+
+        Console.WriteLine("selftest ok");
+        return 0;
+    }
+}
+
+/// <summary>Fan curve: points "temp:percent", temps strictly rising, percent 0..100. One point = fixed speed.</summary>
+static class Curve
+{
+    public static float[][] Parse(string text)
+    {
+        var points = text.Split(' ', StringSplitOptions.RemoveEmptyEntries).Select(pt =>
+        {
+            var tp = pt.Split(':');
+            if (tp.Length != 2 || !float.TryParse(tp[0], CultureInfo.InvariantCulture, out var t) || !float.TryParse(tp[1], CultureInfo.InvariantCulture, out var pct))
+                throw new FormatException($"«{pt}» — нужно температура:процент, например 50:40");
+            if (pct is < 0 or > 100) throw new FormatException($"«{pt}» — процент от 0 до 100");
+            return new[] { t, pct };
+        }).ToArray();
+        if (points.Length == 0) throw new FormatException("кривая пустая");
+        for (int i = 1; i < points.Length; i++)
+            if (points[i][0] <= points[i - 1][0]) throw new FormatException("температуры в кривой должны расти");
+        return points;
+    }
+
+    /// <summary>Same curve, no point below min % (a fan that stops under min never stops).</summary>
+    public static string Floor(string text, float min) => Format([.. Parse(text).Select(p => new[] { p[0], Math.Max(p[1], Math.Min(min, 100)) })]);
+
+    public static string Format(float[][] c) => string.Join(' ', c.Select(p => FormattableString.Invariant($"{p[0]}:{p[1]}")));
+
+    public static float Interp(float[][] c, float t)
+    {
+        if (t <= c[0][0]) return c[0][1];
+        for (int i = 1; i < c.Length; i++)
+            if (t <= c[i][0])
+                return c[i - 1][1] + (c[i][1] - c[i - 1][1]) * (t - c[i - 1][0]) / (c[i][0] - c[i - 1][0]);
+        return c[^1][1];
+    }
+}
+
+record Config(int IntervalMs, FanRule[] Fans, string? Preset = null, RgbState? Rgb = null, FanProfile[]? Profiles = null, RgbState? RgbPrev = null,
+                     LcdItem[]? LcdItems = null, string? LcdMedia = null, int LcdRotation = 0, bool Autostart = true,
+                     NightMode? Night = null, TempRgb? TempColor = null);
+
+/// <summary>From..To (may cross midnight): fans on Preset, lighting off, AIO screen on its logo. Day state comes back after.</summary>
+record NightMode(bool Enabled = false, string From = "23:00", string To = "08:00", string Preset = "silent", bool RgbOff = true, bool LcdOff = true);
+
+/// <summary>Lighting color follows CPU temperature: blue at Min °C → red at Max °C.</summary>
+record TempRgb(bool Enabled = false, int Min = 40, int Max = 85);
+
+static class Auto
+{
+    public static bool IsNight(TimeOnly now, TimeOnly from, TimeOnly to) =>
+        from == to ? false : from < to ? now >= from && now < to : now >= from || now < to;
+
+    /// <summary>Hue 220 (blue) → 0 (red), in 32 steps so the board isn't rewritten for every tenth of a degree.</summary>
+    public static (byte R, byte G, byte B) TempColor(float t, int min, int max)
+    {
+        var k = Math.Round(Math.Clamp((t - min) / Math.Max(1f, max - min), 0, 1) * 32) / 32;
+        var h = 220 * (1 - k) / 60;
+        byte f(double n) { var x = (n + h) % 6; return (byte)Math.Round(255 * (1 - Math.Max(0, Math.Min(Math.Min(x, 4 - x), 1)))); }
+        return (f(5), f(3), f(1));
+    }
+}
+record LcdItem(string Id, string Name, bool Bounce = false);
+record FanProfile(string Id, string Name, FanRule[] Fans);
+record FanRule(string Control, string Sensor, string Curve);
+record RgbState(byte Effect, int Speed, int Brightness, string Color, bool Rainbow);

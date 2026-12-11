@@ -1,0 +1,5 @@
+bin/
+obj/
+# machine logs (contain the PC and user name) and MSI backup made on this PC
+tools/*.log
+tools/msi-run-backup.txt

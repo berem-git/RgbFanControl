@@ -1,0 +1,1072 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>RgbFanControl</title>
+<style>
+  :root {
+    --bg: #0a0b12;
+    --panel: rgba(255, 255, 255, .035);
+    --panel-2: rgba(255, 255, 255, .06);
+    --line: rgba(255, 255, 255, .075);
+    --text: #eceef6;
+    --muted: #8b90a8;
+    --faint: #5a5f78;
+    --glow: #ff2d55;
+    --accent: linear-gradient(135deg, #ff3d77 0%, #a64dff 50%, #2fd4ff 100%);
+    --ok: #3ee6a0;
+    --warn: #ffb547;
+    --bad: #ff5470;
+    --r: 18px;
+  }
+  * { box-sizing: border-box; margin: 0; }
+  html, body { height: 100%; }
+  body {
+    font: 14px/1.45 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+    color: var(--text);
+    background: var(--bg);
+    display: grid;
+    grid-template-columns: 248px 1fr;
+    overflow: hidden;
+    user-select: none;
+  }
+  body::before {
+    content: ""; position: fixed; inset: -20%; z-index: -1; pointer-events: none;
+    background:
+      radial-gradient(40% 35% at 78% 8%, color-mix(in srgb, var(--glow) 22%, transparent), transparent 70%),
+      radial-gradient(35% 40% at 20% 100%, rgba(80, 90, 255, .10), transparent 70%);
+    transition: background .6s;
+  }
+  button, select, input { font: inherit; color: inherit; }
+  button { cursor: pointer; border: 0; background: none; }
+
+  /* ---------- sidebar ---------- */
+  aside {
+    display: flex; flex-direction: column; gap: 6px;
+    padding: 26px 18px 20px;
+    border-right: 1px solid var(--line);
+    background: rgba(255, 255, 255, .015);
+  }
+  .brand { display: flex; gap: 12px; align-items: center; padding: 0 8px 26px; }
+  .brand img { width: 42px; height: 42px; filter: drop-shadow(0 6px 18px rgba(166, 77, 255, .35)); }
+  .brand b { display: block; font: 700 17px/1.1 "Segoe UI Variable Display", "Segoe UI", sans-serif; letter-spacing: .3px; }
+  .brand small { color: var(--muted); font-size: 12px; }
+  nav { display: flex; flex-direction: column; gap: 8px; }
+  nav button {
+    position: relative; display: flex; align-items: center; gap: 14px; width: 100%;
+    padding: 12px 16px 12px 20px; border-radius: 12px; color: var(--muted); font-weight: 600;
+    transition: background .2s, color .2s;
+  }
+  nav button svg { width: 20px; height: 20px; opacity: .8; }
+  nav button:hover { background: rgba(255, 255, 255, .025); color: var(--text); }
+  nav button.on { background: linear-gradient(90deg, rgba(166, 77, 255, .16), rgba(166, 77, 255, .03)); color: var(--text); }
+  nav button.on::before { content: ""; position: absolute; left: 7px; top: 12px; bottom: 12px; width: 3px; border-radius: 3px; background: var(--accent); }
+  .gauge { margin-top: auto; display: grid; place-items: center; padding: 18px 0 6px; position: relative; }
+  .gauge svg { width: 150px; height: 150px; transform: rotate(135deg); }
+  .gauge .val { position: absolute; top: 58px; text-align: center; }
+  .gauge .val b { font: 700 34px/1 "Segoe UI Variable Display", "Segoe UI", sans-serif; }
+  .gauge .val small { display: block; color: var(--muted); font-size: 12px; margin-top: 4px; letter-spacing: 1px; }
+  .pill { margin: 8px auto 0; font-size: 12px; padding: 5px 12px; border-radius: 99px; background: var(--panel); color: var(--muted); }
+  .pill.ok::before, .pill.bad::before { content: "●"; margin-right: 6px; }
+  .pill.ok::before { color: var(--ok); }
+  .pill.bad::before { color: var(--bad); }
+
+  /* ---------- main ---------- */
+  main { overflow-y: auto; padding: 34px 40px 60px; scroll-behavior: smooth; }
+  main::-webkit-scrollbar { width: 10px; }
+  main::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, .08); border-radius: 9px; border: 3px solid var(--bg); }
+  section { display: none; max-width: 1180px; margin: 0 auto; animation: rise .35s ease; }
+  section.on { display: block; }
+  @keyframes rise { from { opacity: 0; transform: translateY(8px); } }
+  header.page { display: flex; align-items: end; justify-content: space-between; margin-bottom: 26px; }
+  h1 { font: 700 30px/1.1 "Segoe UI Variable Display", "Segoe UI", sans-serif; letter-spacing: -.3px; }
+  header.page p { color: var(--muted); margin-top: 6px; }
+  h2 { font-size: 13px; text-transform: uppercase; letter-spacing: 1.4px; color: var(--muted); font-weight: 700; margin: 30px 0 14px; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: var(--r); }
+
+  /* ---------- lighting ---------- */
+  .preview { position: relative; height: 190px; overflow: hidden; display: grid; place-items: center; }
+  .preview canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+  .preview .tag { position: absolute; left: 22px; top: 18px; font-weight: 700; }
+  .preview .tag small { display: block; color: var(--muted); font-weight: 400; font-size: 12px; }
+  .effects { display: grid; grid-template-columns: repeat(auto-fill, minmax(148px, 1fr)); gap: 10px; }
+  .fx {
+    position: relative; text-align: left; padding: 12px 14px 12px; border-radius: 14px;
+    background: var(--panel); border: 1px solid var(--line); font-weight: 600; font-size: 13px;
+    transition: transform .15s, background .2s, border-color .2s;
+  }
+  .fx:hover { transform: translateY(-2px); background: var(--panel-2); }
+  .fx i { display: block; height: 6px; border-radius: 9px; margin-bottom: 10px; opacity: .9; }
+  .fx.on { border-color: transparent; background: linear-gradient(var(--bg), var(--bg)) padding-box, var(--accent) border-box; border: 1px solid transparent; }
+  .fx.on::after { content: ""; position: absolute; inset: 0; border-radius: inherit; box-shadow: 0 0 24px rgba(166, 77, 255, .25); pointer-events: none; }
+  .settings { display: grid; grid-template-columns: 1.3fr 1fr; gap: 14px; margin-top: 14px; }
+  .settings .card { padding: 20px 22px; }
+  .row { display: flex; align-items: center; justify-content: space-between; gap: 16px; min-height: 44px; }
+  .row + .row { border-top: 1px solid var(--line); margin-top: 6px; padding-top: 6px; }
+  .row label { color: var(--muted); font-weight: 600; }
+  .palette { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 8px; padding: 16px; transition: opacity .2s; }
+  .chip {
+    position: relative; display: flex; align-items: center; gap: 10px; padding: 9px 12px; border-radius: 12px;
+    background: rgba(255, 255, 255, .025); border: 1px solid transparent; font-size: 13px; font-weight: 600; text-align: left;
+    transition: background .15s, border-color .15s;
+  }
+  .chip:hover { background: var(--panel-2); }
+  .chip i { width: 22px; height: 22px; flex: none; border-radius: 50%; box-shadow: inset 0 0 0 2px rgba(255, 255, 255, .14), 0 0 14px var(--c); background: var(--c); }
+  .chip span { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+  .chip small { font: 500 11px/1 "Cascadia Mono", Consolas, monospace; color: #7c819c; letter-spacing: .5px; }
+  .chip.on small { color: var(--muted); }
+  .chip.on { border-color: rgba(255, 255, 255, .5); background: var(--panel-2); }
+  .chip.custom i { background: conic-gradient(red, yellow, lime, cyan, blue, magenta, red); box-shadow: none; }
+  .chip.custom.on i { background: var(--c); box-shadow: inset 0 0 0 2px rgba(255, 255, 255, .14), 0 0 14px var(--c); }
+
+  /* custom color picker */
+  .picker {
+    position: fixed; z-index: 10; width: 300px; padding: 16px; border-radius: 20px;
+    background: rgba(20, 22, 34, .97); border: 1px solid rgba(255, 255, 255, .1); backdrop-filter: blur(16px);
+    box-shadow: 0 24px 60px rgba(0, 0, 0, .6);
+    opacity: 0; transform: translateY(6px) scale(.98); pointer-events: none; transition: opacity .18s, transform .18s;
+  }
+  .picker.show { opacity: 1; transform: none; pointer-events: auto; }
+  .picker .sv {
+    position: relative; height: 170px; border-radius: 14px; cursor: crosshair; touch-action: none;
+    background: linear-gradient(to top, #000, transparent), linear-gradient(to right, #fff, var(--hue, red));
+  }
+  .picker .hue {
+    position: relative; height: 14px; margin: 18px 2px 4px; border-radius: 99px; cursor: pointer; touch-action: none;
+    background: linear-gradient(90deg, #f00, #ff0, #0f0, #0ff, #00f, #f0f, #f00);
+  }
+  .picker .sv i, .picker .hue i {
+    position: absolute; width: 20px; height: 20px; border-radius: 50%; transform: translate(-50%, -50%); pointer-events: none;
+    border: 3px solid #fff; box-shadow: 0 2px 10px rgba(0, 0, 0, .6);
+  }
+  .picker .hue i { top: 50%; }
+  .pk-row { display: flex; gap: 10px; align-items: center; margin-top: 16px; }
+  .pk-prev { width: 38px; height: 38px; flex: none; border-radius: 12px; background: var(--c); box-shadow: inset 0 0 0 2px rgba(255, 255, 255, .14), 0 0 20px var(--c); }
+  .pk-hex {
+    flex: 1; min-width: 0; padding: 10px 12px; border-radius: 11px; background: rgba(0, 0, 0, .35); border: 1px solid var(--line);
+    outline: none; font: 600 14px/1 "Cascadia Mono", Consolas, monospace; letter-spacing: 1px; user-select: text;
+  }
+  .pk-hex:focus { border-color: #a64dff; }
+  .pk-ok { padding: 10px 16px; border-radius: 11px; background: var(--accent); color: #fff; font-weight: 700; }
+
+  /* pump: fixed speed 50..100 % */
+  .pump-ctl { margin-top: 18px; padding: 22px 22px 16px; border-radius: 14px; background: rgba(0, 0, 0, .25); transition: opacity .2s; }
+  .pump-ctl.dis { opacity: .3; }
+  .pump-val { display: flex; align-items: baseline; gap: 4px; margin-bottom: 18px; }
+  .pump-val b {
+    font: 800 54px/1 "Segoe UI Variable Display", "Segoe UI", sans-serif; font-variant-numeric: tabular-nums;
+    background: var(--accent); -webkit-background-clip: text; background-clip: text; color: transparent;
+  }
+  .pump-val span { font-size: 22px; font-weight: 700; color: var(--muted); }
+  .pump-val small { margin-left: auto; color: var(--muted); font-size: 12px; text-align: right; }
+  input[type=range].pump-range { width: 100%; height: 12px; background: linear-gradient(90deg, #2fd4ff, #a64dff var(--p), rgba(255, 255, 255, .08) var(--p)); }
+  input[type=range].pump-range::-webkit-slider-thumb { width: 26px; height: 26px; border: 4px solid #a64dff; box-shadow: 0 0 0 6px rgba(166, 77, 255, .18), 0 4px 14px rgba(0, 0, 0, .5); }
+  .pump-scale { display: flex; justify-content: space-between; margin-top: 10px; padding: 0 6px; color: var(--faint); font-size: 11px; }
+  .seg { display: inline-flex; background: rgba(0, 0, 0, .3); border: 1px solid var(--line); border-radius: 12px; padding: 3px; }
+  .seg button { padding: 7px 14px; border-radius: 9px; color: var(--muted); font-weight: 600; font-size: 13px; transition: background .2s, color .2s; }
+  .seg button.on { background: var(--panel-2); color: var(--text); box-shadow: 0 2px 8px rgba(0, 0, 0, .35); }
+  .seg.disabled, .dis { opacity: .35; pointer-events: none; }
+  .switch { width: 46px; height: 26px; border-radius: 99px; background: rgba(255, 255, 255, .1); position: relative; transition: background .25s; }
+  .switch::after { content: ""; position: absolute; top: 3px; left: 3px; width: 20px; height: 20px; border-radius: 50%; background: #fff; transition: transform .25s; }
+  .switch.on { background: var(--accent); }
+  .switch.on::after { transform: translateX(20px); }
+  .autorun { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 14px; font-size: 12px; color: var(--muted); font-weight: 600; cursor: pointer; }
+  .autorun .switch { transform: scale(.85); }
+  input[type=range] { -webkit-appearance: none; appearance: none; width: 220px; height: 6px; border-radius: 9px; background: linear-gradient(90deg, var(--fill, #a64dff) var(--p, 100%), rgba(255, 255, 255, .1) 0); }
+  input[type=range]::-webkit-slider-thumb { -webkit-appearance: none; width: 18px; height: 18px; border-radius: 50%; background: #fff; box-shadow: 0 2px 10px rgba(0, 0, 0, .5); cursor: pointer; }
+  .num { min-width: 46px; text-align: right; font-weight: 700; font-variant-numeric: tabular-nums; }
+  .actions { display: flex; flex-direction: column; gap: 12px; justify-content: center; padding: 22px; }
+  .primary {
+    padding: 16px 22px; border-radius: 14px; font-weight: 700; font-size: 15px; color: #fff;
+    background: var(--accent); box-shadow: 0 10px 30px rgba(166, 77, 255, .35); transition: transform .15s, box-shadow .2s, filter .2s;
+  }
+  .primary:hover { transform: translateY(-1px); filter: brightness(1.08); box-shadow: 0 14px 36px rgba(166, 77, 255, .45); }
+  .primary:active { transform: translateY(1px); }
+  .ghost { padding: 12px 18px; border-radius: 12px; color: var(--muted); font-weight: 600; border: 1px solid var(--line); transition: color .2s, background .2s; }
+  .ghost:hover { color: var(--text); background: var(--panel); }
+  .hint { color: var(--faint); font-size: 12px; text-align: center; }
+
+  /* inputs */
+  .inp {
+    padding: 9px 12px; border-radius: 11px; background: rgba(0, 0, 0, .35); border: 1px solid var(--line); outline: none;
+    color: var(--text); font: inherit; font-weight: 600; color-scheme: dark; user-select: text;
+  }
+  .inp:focus { border-color: #a64dff; }
+  .num-in { width: 70px; text-align: center; }
+  select.inp { min-width: 220px; cursor: pointer; }
+  .n-time { display: flex; align-items: center; gap: 10px; color: var(--muted); }
+  .night-card { padding: 14px 22px; max-width: 720px; }
+
+  /* temperature color */
+  .temprgb { padding: 20px 22px; }
+  .tr-bar {
+    position: relative; height: 14px; margin: 22px 0 12px; border-radius: 99px;
+    background: linear-gradient(90deg, hsl(220 100% 50%), hsl(165 100% 50%), hsl(110 100% 50%), hsl(55 100% 50%), hsl(0 100% 50%));
+  }
+  .temprgb.off .tr-bar, .temprgb.off .tr-scale { opacity: .3; }
+  .tr-bar i { position: absolute; top: 50%; width: 22px; height: 22px; border-radius: 50%; border: 4px solid #fff; transform: translate(-50%, -50%); box-shadow: 0 2px 10px rgba(0, 0, 0, .6); transition: left .8s; }
+  .tr-bar b { position: absolute; bottom: 24px; left: 50%; transform: translateX(-50%); font-size: 12px; white-space: nowrap; }
+  .tr-scale { display: flex; justify-content: space-between; color: var(--muted); font-size: 13px; font-weight: 600; }
+
+  /* fan check */
+  header.page .ghost { white-space: nowrap; }
+  .fc { padding: 18px 22px; margin-bottom: 14px; }
+  .fc-head { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: 14px; }
+  .fc-head b { font-size: 15px; }
+  .fc-head small { color: var(--muted); }
+  .fc-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 10px; }
+  .fc-item { padding: 12px 14px; border-radius: 12px; background: rgba(0, 0, 0, .25); }
+  .fc-item b { display: block; font-size: 13px; margin-bottom: 6px; }
+  .fc-item span { display: block; font-size: 12px; color: var(--muted); line-height: 1.6; }
+  .fc-item .tag { display: inline-block; padding: 2px 8px; border-radius: 6px; font-size: 11px; font-weight: 700; margin-bottom: 6px; }
+  .tag.ok { background: rgba(62, 230, 160, .15); color: var(--ok); }
+  .tag.warn { background: rgba(255, 191, 0, .15); color: #ffbf00; }
+  .tag.off { background: rgba(255, 255, 255, .06); color: var(--faint); }
+  .fc .progress { display: block; }
+  .fc-save { display: flex; align-items: center; gap: 18px; margin-top: 16px; }
+  .fc-save .primary { padding: 12px 20px; font-size: 14px; white-space: nowrap; }
+  .fc-save small { color: var(--muted); font-size: 12px; line-height: 1.5; }
+
+  /* AIO screen */
+  header.page .pill { margin: 0; }
+  .lcd-top { display: grid; grid-template-columns: 1.4fr 1fr; gap: 14px; }
+  .lcd-now { display: flex; gap: 26px; align-items: center; padding: 24px; }
+  .screen {
+    width: 300px; flex: none; padding: 12px; border-radius: 22px; background: linear-gradient(145deg, #1c1e2b, #0b0c12);
+    box-shadow: inset 0 0 0 1px rgba(255, 255, 255, .08), 0 20px 50px rgba(0, 0, 0, .5), 0 0 60px rgba(166, 77, 255, .12);
+  }
+  .screen div { aspect-ratio: var(--ar, 4 / 3); border-radius: 10px; overflow: hidden; background: #000 center / cover; display: grid; place-items: center; color: var(--faint); font-size: 12px; }
+  .screen div i { width: 100%; height: 100%; background: center / cover; transition: transform .35s ease; }
+  .bounce { display: flex; align-items: center; gap: 12px; margin-top: 22px; cursor: pointer; font-weight: 600; }
+  .bounce span { display: flex; flex-direction: column; gap: 3px; }
+  .bounce span small { font-weight: 500; font-size: 12px; }
+  .tile .pp { position: absolute; top: 16px; left: 16px; padding: 3px 8px; border-radius: 8px; background: rgba(0, 0, 0, .6); font-size: 12px; font-weight: 700; }
+  .lcd-rot { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 6px 2px; color: var(--muted); font-weight: 600; }
+  .lcd-now b { display: block; font-size: 20px; margin-bottom: 6px; }
+  .lcd-now small { color: var(--muted); }
+  .lcd-actions { display: flex; flex-direction: column; gap: 10px; justify-content: center; padding: 22px; }
+  label.primary { display: block; text-align: center; cursor: pointer; }
+  .lcd-actions.busy > :not(.progress) { opacity: .35; pointer-events: none; }
+  .progress { display: none; position: relative; height: 34px; border-radius: 10px; background: rgba(0, 0, 0, .35); overflow: hidden; }
+  .lcd-actions.busy .progress { display: block; }
+  .progress i { position: absolute; inset: 0 auto 0 0; width: 0; background: var(--accent); opacity: .5; transition: width .2s; }
+  .progress span { position: relative; display: grid; place-items: center; height: 100%; font-size: 12px; font-weight: 600; }
+  .lcd-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 12px; }
+  .tile { position: relative; padding: 10px; border-radius: var(--r); background: var(--panel); border: 1px solid var(--line); cursor: pointer; transition: transform .15s, background .2s; }
+  .tile:hover { transform: translateY(-2px); background: var(--panel-2); }
+  .tile.on { border-color: transparent; background: linear-gradient(var(--bg), var(--bg)) padding-box, var(--accent) border-box; box-shadow: 0 0 24px rgba(166, 77, 255, .25); }
+  .tile .thumb { aspect-ratio: var(--ar, 4 / 3); border-radius: 10px; background: #000 center / cover; }
+  .tile b { display: block; margin: 10px 4px 2px; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .tile small { margin: 0 4px; color: var(--faint); font-size: 11px; }
+  .tile .del {
+    position: absolute; top: 16px; right: 16px; width: 30px; height: 30px; border-radius: 9px; display: grid; place-items: center;
+    background: rgba(0, 0, 0, .6); color: #fff; opacity: 0; transition: opacity .15s, background .15s;
+  }
+  .tile:hover .del { opacity: 1; }
+  .tile .del:hover { background: var(--bad); }
+  .tile .del svg { width: 16px; height: 16px; }
+
+  /* ---------- fans ---------- */
+  .presets { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 12px; }
+  .preset {
+    text-align: left; padding: 18px; border-radius: var(--r); background: var(--panel); border: 1px solid var(--line);
+    transition: transform .15s, background .2s; position: relative; cursor: pointer;
+  }
+  .preset .del {
+    position: absolute; top: 10px; right: 10px; width: 28px; height: 28px; border-radius: 9px; display: grid; place-items: center;
+    color: var(--muted); opacity: 0; transition: opacity .15s, background .15s, color .15s;
+  }
+  .preset:hover .del { opacity: 1; }
+  .preset .del:hover { background: rgba(255, 84, 112, .15); color: var(--bad); }
+  .preset .del svg { width: 16px; height: 16px; margin: 0; }
+  .preset.add { border: 1px dashed rgba(255, 255, 255, .16); background: transparent; }
+  .preset.add:hover { border-color: rgba(166, 77, 255, .6); background: rgba(166, 77, 255, .06); }
+  .preset.add input {
+    width: 100%; margin: 2px 0 10px; padding: 9px 11px; border-radius: 10px; background: rgba(0, 0, 0, .35);
+    border: 1px solid var(--line); outline: none; user-select: text;
+  }
+  .preset.add input:focus { border-color: #a64dff; }
+  .preset.add .go { width: 100%; padding: 8px; border-radius: 10px; background: var(--accent); font-weight: 700; color: #fff; }
+  .preset:hover { transform: translateY(-2px); background: var(--panel-2); }
+  .preset svg { width: 26px; height: 26px; margin-bottom: 12px; color: var(--muted); }
+  .preset b { display: block; font-size: 15px; }
+  .preset small { color: var(--muted); font-size: 12px; }
+  .preset.on { background: linear-gradient(#11121c, #11121c) padding-box, var(--accent) border-box; border: 1px solid transparent; box-shadow: 0 10px 30px rgba(166, 77, 255, .18); }
+  .preset.on svg { color: #fff; }
+  .fans { display: grid; grid-template-columns: repeat(auto-fill, minmax(360px, 1fr)); gap: 14px; }
+  .fan { padding: 18px 20px 16px; }
+  .fan-head { display: flex; align-items: center; gap: 14px; }
+  .rotor { width: 42px; height: 42px; flex: none; color: #c9cde0; }
+  .rotor.spin { animation: spin var(--d, 1s) linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .fan-head .name { font-weight: 700; font-size: 15px; }
+  .fan-head .sub { color: var(--muted); font-size: 12px; }
+  .fan-head .rpm { margin-left: auto; text-align: right; }
+  .fan-head .rpm b { font: 700 24px/1 "Segoe UI Variable Display", "Segoe UI", sans-serif; font-variant-numeric: tabular-nums; }
+  .fan-head .rpm small { display: block; color: var(--muted); font-size: 11px; letter-spacing: .5px; }
+  .fan-ctl { display: flex; gap: 10px; align-items: center; margin: 14px 0 10px; }
+  select {
+    flex: 1; min-width: 0; padding: 8px 12px; border-radius: 11px; background: rgba(0, 0, 0, .3); border: 1px solid var(--line);
+    outline: none; cursor: pointer; appearance: none;
+    background-image: linear-gradient(45deg, transparent 50%, var(--muted) 50%), linear-gradient(135deg, var(--muted) 50%, transparent 50%);
+    background-position: calc(100% - 17px) 55%, calc(100% - 12px) 55%; background-size: 5px 5px; background-repeat: no-repeat;
+  }
+  select option { background: #151726; }
+  .curve { width: 100%; height: 180px; display: block; border-radius: 12px; background: rgba(0, 0, 0, .25); touch-action: none; }
+  .curve.dis { opacity: .3; }
+  .curve .grid line { stroke: rgba(255, 255, 255, .06); }
+  .curve text { fill: var(--faint); font-size: 10px; }
+  .curve .pt { fill: #fff; stroke: #a64dff; stroke-width: 3; cursor: grab; transition: r .15s; }
+  .curve .pt:hover { r: 8; }
+  .fan-foot { display: flex; justify-content: space-between; margin-top: 8px; font-size: 12px; color: var(--faint); gap: 10px; }
+  .fan-foot .err { color: var(--bad); }
+  .empty { padding: 40px; text-align: center; color: var(--muted); }
+  .empty b { display: block; color: var(--text); font-size: 17px; margin-bottom: 8px; }
+  .temps { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 10px; }
+  .temp { padding: 14px 16px; }
+  .temp .top { display: flex; justify-content: space-between; align-items: baseline; }
+  .temp .top span { color: var(--muted); font-size: 12px; }
+  .temp .top b { font-size: 20px; font-variant-numeric: tabular-nums; }
+  .bar { height: 5px; border-radius: 9px; background: rgba(255, 255, 255, .07); margin-top: 10px; overflow: hidden; }
+  .bar i { display: block; height: 100%; border-radius: 9px; background: linear-gradient(90deg, #2fd4ff, #a64dff, #ff3d77); background-size: 300px 100%; transition: width .6s; }
+
+  /* ---------- toast ---------- */
+  #toast {
+    position: fixed; right: 28px; bottom: 28px; padding: 13px 18px; border-radius: 14px; max-width: 460px;
+    background: rgba(24, 26, 40, .92); border: 1px solid var(--line); backdrop-filter: blur(12px);
+    box-shadow: 0 16px 40px rgba(0, 0, 0, .5); font-weight: 600;
+    transform: translateY(20px); opacity: 0; transition: .3s; pointer-events: none;
+  }
+  #toast.show { transform: none; opacity: 1; }
+  #toast.error { border-color: rgba(255, 84, 112, .5); }
+  #toast::before { content: "✓"; margin-right: 10px; color: var(--ok); }
+  #toast.error::before { content: "!"; color: var(--bad); }
+  .banner { padding: 14px 18px; border-radius: 14px; margin-bottom: 18px; background: rgba(255, 84, 112, .08); border: 1px solid rgba(255, 84, 112, .3); }
+</style>
+</head>
+<body>
+<aside>
+  <div class="brand"><img src="icon.png" alt=""><div><b>RGB · FAN</b><small id="board">MSI</small></div></div>
+  <nav>
+    <button data-page="rgb" class="on">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M9 18h6M10 22h4M12 2a7 7 0 0 0-4 12.7c.6.5 1 1.3 1 2.1V17h6v-.2c0-.8.4-1.6 1-2.1A7 7 0 0 0 12 2z"/></svg>
+      Подсветка</button>
+    <button data-page="fans">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="2"/><path d="M12 10c0-4 1-7 4-7s3 4-2 7M14 12c4 0 7 1 7 4s-4 3-7-2M12 14c0 4-1 7-4 7s-3-4 2-7M10 12c-4 0-7-1-7-4s4-3 7 2"/></svg>
+      Кулеры</button>
+    <button data-page="temps">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M14 14.8V4a2 2 0 0 0-4 0v10.8a4 4 0 1 0 4 0z"/></svg>
+      Датчики</button>
+    <button data-page="lcd">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8M12 17v4M10 8.5v5l4-2.5z"/></svg>
+      Экран</button>
+    <button data-page="night">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>
+      Ночь</button>
+  </nav>
+  <div class="gauge">
+    <svg viewBox="0 0 120 120">
+      <defs><linearGradient id="gg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#2fd4ff"/><stop offset=".5" stop-color="#a64dff"/><stop offset="1" stop-color="#ff3d77"/></linearGradient></defs>
+      <circle cx="60" cy="60" r="50" fill="none" stroke="rgba(255,255,255,.07)" stroke-width="9" stroke-dasharray="235.6 314.2" stroke-linecap="round"/>
+      <circle id="gaugeArc" cx="60" cy="60" r="50" fill="none" stroke="url(#gg)" stroke-width="9" stroke-dasharray="0 314.2" stroke-linecap="round" style="transition: stroke-dasharray .8s"/>
+    </svg>
+    <div class="val"><b id="cpuTemp">—</b><small>CPU °C</small></div>
+    <div class="pill" id="adminPill">…</div>
+    <label class="autorun" title="Стартует свёрнутой в трей при входе в Windows"><span>Запуск с Windows</span><button class="switch" id="autorun"></button></label>
+  </div>
+</aside>
+
+<main>
+  <section id="rgb" class="on">
+    <header class="page"><div><h1>Подсветка</h1><p>Mystic Light на плате. Настройка записывается в саму плату и держится без программы.</p></div></header>
+    <div class="card preview">
+      <canvas id="leds"></canvas>
+      <div class="tag" id="fxTag">Статичный<small>превью</small></div>
+    </div>
+    <h2>Эффект</h2>
+    <div class="effects" id="effects"></div>
+    <h2>Цвет</h2>
+    <div class="card palette" id="swatches"></div>
+    <div class="settings">
+      <div class="card">
+        <div class="row" id="rainbowRow" style="border-top:0;margin-top:0;padding-top:0"><label>Радуга вместо цвета</label><button class="switch" id="rainbow"></button></div>
+        <div class="row" id="speedRow"><label>Скорость</label><div style="display:flex;gap:14px;align-items:center"><input type="range" id="speed" min="0" max="2" step="1" value="1" title="У платы три скорости"><span class="num" id="speedVal">50%</span></div></div>
+        <div class="row" id="brightRow"><label>Яркость</label><div style="display:flex;gap:14px;align-items:center"><input type="range" id="bright" min="0" max="10" step="1" value="10"><span class="num" id="brightVal">100%</span></div></div>
+      </div>
+      <div class="card actions">
+        <button class="primary" id="apply">Применить</button>
+        <button class="ghost" id="undo">Вернуть предыдущее</button>
+      </div>
+    </div>
+    <h2>Цвет от температуры</h2>
+    <div class="card temprgb">
+      <div class="row" style="border:0;margin:0;padding:0"><label>Подсветка меняет цвет вместе с температурой процессора</label><button class="switch" id="trOn"></button></div>
+      <div class="tr-bar"><i id="trNow"><b id="trNowVal"></b></i></div>
+      <div class="tr-scale">
+        <label>синий при <input class="inp num-in" type="number" id="trMin" min="0" max="105"> °C</label>
+        <label>красный при <input class="inp num-in" type="number" id="trMax" min="5" max="110"> °C</label>
+      </div>
+    </div>
+  </section>
+
+  <section id="fans">
+    <header class="page"><div><h1>Кулеры</h1></div>
+      <button class="ghost" id="fcStart" title="Около минуты: все кулеры кроме помпы проходят от 100 до 0 %">Проверить кулеры</button></header>
+    <div id="fatal"></div>
+    <div id="fanCheckBox"></div>
+    <h2 style="margin-top:0">Пресеты</h2>
+    <div class="presets" id="presets"></div>
+    <h2>Каждый кулер</h2>
+    <div class="fans" id="fanList"></div>
+    <p class="hint" style="margin-top:14px">Тяни точки мышкой · двойной клик по графику — новая точка · двойной клик по точке — удалить. При 90 °C и выше все кулеры на 100 %.</p>
+  </section>
+
+  <section id="temps">
+    <header class="page"><div><h1>Датчики</h1><p>Температуры процессора и платы.</p></div></header>
+    <div class="temps" id="tempList"></div>
+  </section>
+
+  <section id="night">
+    <header class="page"><div><h1>Ночной режим</h1><p>По расписанию: тихие кулеры, подсветка и экран водянки гаснут. Утром всё возвращается как было.</p></div><div class="pill" id="nightPill">…</div></header>
+    <div class="card night-card">
+      <div class="row"><label>Включить ночной режим</label><button class="switch" id="nOn"></button></div>
+      <div class="row"><label>Время</label><div class="n-time">с <input class="inp" type="time" id="nFrom"> до <input class="inp" type="time" id="nTo"></div></div>
+      <div class="row"><label>Кулеры ночью</label><select class="inp" id="nPreset"></select></div>
+      <div class="row"><label>Выключать подсветку</label><button class="switch" id="nRgb"></button></div>
+      <div class="row"><label>Экран водянки — логотип</label><button class="switch" id="nLcd"></button></div>
+    </div>
+    <p class="hint" style="margin-top:14px;text-align:left">Если ночью поменять настройки вручную, утром всё равно вернётся то, что было днём. При 90 °C кулеры уходят на 100 % и ночью.</p>
+  </section>
+
+  <section id="lcd">
+    <header class="page"><div><h1>Экран водянки</h1><p>Фото, GIF или видео на экран Thermalright. Крутится, пока программа работает (можно в трее).</p></div><div class="pill" id="lcdPill">…</div></header>
+    <div class="lcd-top">
+      <div class="card lcd-now"><div class="screen"><div id="lcdNowImg">логотип</div></div><div class="lcd-info"><b id="lcdNowName">—</b><small id="lcdNowHint">сейчас на экране</small>
+        <label class="bounce" id="bounceRow" title="Анимация идёт вперёд, потом назад — без рывка, когда она начинается заново"><button class="switch" id="bounce"></button><span>Туда-обратно<small>0 → 100 → 0, без рывка на стыке</small></span></label></div></div>
+      <div class="card lcd-actions" id="lcdActions">
+        <label class="primary">Добавить фото, GIF или видео<input type="file" id="lcdFile" accept="image/*,video/*" hidden></label>
+        <div class="lcd-rot"><span>Поворот экрана</span><div class="seg" id="lcdRot"><button data-v="0">0°</button><button data-v="90">90°</button><button data-v="180">180°</button><button data-v="270">270°</button></div></div>
+        <button class="ghost" id="lcdOff">Выключить — показать логотип</button>
+        <div class="progress"><i id="lcdProgBar"></i><span id="lcdProgText"></span></div>
+      </div>
+    </div>
+    <h2>Библиотека</h2>
+    <div class="lcd-grid" id="lcdGrid"></div>
+  </section>
+</main>
+<div id="toast"></div>
+
+<script>
+"use strict";
+const $ = s => document.querySelector(s);
+const post = m => window.chrome?.webview?.postMessage(m);
+const el = (tag, cls, html) => { const e = document.createElement(tag); if (cls) e.className = cls; if (html != null) e.innerHTML = html; return e; };
+
+let S = { effects: [], presets: [], temps: [], fans: [] };   // from the app
+let live = { temps: {}, fans: {} };                              // latest tick
+const ui = { effect: 1, color: "#ff2d55", rainbow: false, speed: 1, brightness: 10 };
+let dragging = false;
+
+/* ---------- navigation ---------- */
+document.querySelectorAll("nav button").forEach(b => b.onclick = () => {
+  document.querySelectorAll("nav button").forEach(x => x.classList.toggle("on", x === b));
+  document.querySelectorAll("section").forEach(s => s.classList.toggle("on", s.id === b.dataset.page));
+});
+
+/* ---------- colors ---------- */
+const hsv = h => { h = ((h % 360) + 360) % 360; const f = n => { const k = (n + h / 60) % 6; return 255 * (1 - Math.max(0, Math.min(k, 4 - k, 1))); }; return [f(5), f(3), f(1)]; };
+const hex2rgb = h => [1, 3, 5].map(i => parseInt(h.slice(i, i + 2), 16));
+// Popular named colors. LEDs have no "dark": deep shades (бургунди, индиго) come out as a dimmer version of the hue.
+const SWATCHES = [
+  ["Красный", "#ff0000"], ["Бургунди", "#800020"], ["Малиновый", "#dc143c"], ["Неоновый розовый", "#ff2d55"],
+  ["Коралловый", "#ff7f50"], ["Оранжевый", "#ff6a00"], ["Янтарный", "#ffbf00"], ["Золотой", "#ffd700"],
+  ["Жёлтый", "#ffff00"], ["Лайм", "#bfff00"], ["Зелёный", "#00ff00"], ["Изумрудный", "#50c878"],
+  ["Мятный", "#3eb489"], ["Тиффани", "#0abab5"], ["Бирюзовый", "#40e0d0"], ["Циан", "#00ffff"],
+  ["Небесный", "#87ceeb"], ["Синий", "#0000ff"], ["Индиго", "#4b0082"], ["Фиолетовый", "#8a2be2"],
+  ["Лавандовый", "#b57edc"], ["Пурпурный", "#ff00ff"], ["Розовый", "#ff69b4"], ["Персиковый", "#ffb07c"],
+  ["Тёплый белый", "#ffd6a0"], ["Белый", "#ffffff"],
+];
+
+/* ---------- lighting page ---------- */
+function fxOf(code) { return S.effects.find(e => e.code === code) ?? S.effects[0]; }
+
+function renderEffects() {
+  const box = $("#effects"); box.innerHTML = "";
+  for (const e of S.effects) {
+    const b = el("button", "fx" + (e.code === ui.effect ? " on" : ""));
+    const stripe = e.code === 0 ? "#1b1d2a"
+      : (e.hasColor ? `linear-gradient(90deg, transparent, ${ui.color}, transparent)` : "linear-gradient(90deg,#ff3d3d,#ffd60a,#3ee6a0,#2fd4ff,#a64dff,#ff3d77)");
+    b.innerHTML = `<i style="background:${stripe}"></i>${e.name}`;
+    b.onclick = () => { ui.effect = e.code; syncRgb(); };
+    box.append(b);
+  }
+}
+
+function renderSwatches() {
+  const box = $("#swatches"); box.innerHTML = "";
+  for (const [name, c] of SWATCHES) {
+    const b = el("button", "chip" + (c === ui.color ? " on" : ""), `<i style="--c:${c}"></i><span>${name}<small>${c.toUpperCase()}</small></span>`);
+    b.onclick = () => { ui.color = c; syncRgb(); };
+    box.append(b);
+  }
+  const known = SWATCHES.some(([, c]) => c === ui.color);
+  const custom = el("button", "chip custom" + (known ? "" : " on"), `<i style="--c:${ui.color}"></i><span>Свой цвет<small>${known ? "любой оттенок" : ui.color.toUpperCase()}</small></span>`);
+  custom.onclick = e => { e.stopPropagation(); openPicker(custom); };
+  box.append(custom);
+}
+
+/* custom color picker: saturation/brightness square + hue bar + HEX */
+const picker = el("div", "picker", `<div class="sv"><i></i></div><div class="hue"><i></i></div>
+  <div class="pk-row"><span class="pk-prev"></span><input class="pk-hex" maxlength="7" spellcheck="false"><button class="pk-ok">Готово</button></div>`);
+document.body.append(picker);
+const pkSv = picker.querySelector(".sv"), pkHue = picker.querySelector(".hue"), pkHex = picker.querySelector(".pk-hex");
+let pk = { h: 0, s: 1, v: 1 };
+const hsv2hex = (h, s, v) => "#" + [5, 3, 1].map(n => { const k = (n + h / 60) % 6; return Math.round(255 * (v - v * s * Math.max(0, Math.min(k, 4 - k, 1)))).toString(16).padStart(2, "0"); }).join("");
+function hex2hsv(hex) {
+  const [r, g, b] = hex2rgb(hex).map(x => x / 255), mx = Math.max(r, g, b), d = mx - Math.min(r, g, b);
+  let h = !d ? 0 : mx === r ? ((g - b) / d) % 6 : mx === g ? (b - r) / d + 2 : (r - g) / d + 4;
+  return { h: (h * 60 + 360) % 360, s: mx ? d / mx : 0, v: mx };
+}
+function paintPicker() {
+  const hex = hsv2hex(pk.h, pk.s, pk.v);
+  pkSv.style.setProperty("--hue", hsv2hex(pk.h, 1, 1));
+  Object.assign(pkSv.querySelector("i").style, { left: pk.s * 100 + "%", top: (1 - pk.v) * 100 + "%", background: hex });
+  Object.assign(pkHue.querySelector("i").style, { left: pk.h / 360 * 100 + "%", background: hsv2hex(pk.h, 1, 1) });
+  picker.querySelector(".pk-prev").style.setProperty("--c", hex);
+  if (document.activeElement !== pkHex) pkHex.value = hex.toUpperCase();
+  ui.color = hex; syncRgb(false);
+}
+function dragArea(area, set) {
+  area.addEventListener("pointerdown", e => {
+    area.setPointerCapture(e.pointerId);
+    const move = e => { const r = area.getBoundingClientRect(); set(Math.min(Math.max((e.clientX - r.left) / r.width, 0), 1), Math.min(Math.max((e.clientY - r.top) / r.height, 0), 1)); paintPicker(); };
+    move(e); area.onpointermove = move; area.onpointerup = () => area.onpointermove = null;
+  });
+}
+dragArea(pkSv, (x, y) => { pk.s = x; pk.v = 1 - y; });
+dragArea(pkHue, x => { pk.h = Math.min(x * 360, 359.9); });
+pkHex.oninput = () => { const v = pkHex.value.trim().replace(/^#?/, "#"); if (/^#[0-9a-f]{6}$/i.test(v)) { pk = hex2hsv(v.toLowerCase()); paintPicker(); } };
+function openPicker(anchor) {
+  pk = hex2hsv(ui.color);
+  const r = anchor.getBoundingClientRect(), h = 300;
+  picker.style.left = Math.min(r.left, innerWidth - 316) + "px";
+  picker.style.top = (r.bottom + 8 + h > innerHeight ? r.top - h - 8 : r.bottom + 8) + "px";
+  picker.classList.add("show"); paintPicker();
+}
+const closePicker = () => { if (picker.classList.contains("show")) { picker.classList.remove("show"); renderSwatches(); } };
+picker.querySelector(".pk-ok").onclick = closePicker;
+picker.addEventListener("click", e => e.stopPropagation());
+document.addEventListener("click", closePicker); // click, not pointerdown: a chip under the cursor still gets its click
+document.addEventListener("keydown", e => { if (e.key === "Escape") closePicker(); if (e.key === "Enter" && picker.classList.contains("show")) closePicker(); });
+$("main").addEventListener("scroll", closePicker);
+
+function syncRgb(redrawSwatches = true) {
+  const fx = fxOf(ui.effect);
+  if (!fx.hasColor && fx.hasRainbow) ui.rainbow = true;
+  if (!fx.hasRainbow) ui.rainbow = false;
+  $("#rainbow").classList.toggle("on", ui.rainbow);
+  $("#rainbowRow").classList.toggle("dis", !(fx.hasColor && fx.hasRainbow));
+  $("#swatches").classList.toggle("dis", !fx.hasColor || ui.rainbow);
+  $("#speedRow").classList.toggle("dis", !fx.hasSpeed);
+  $("#brightRow").classList.toggle("dis", fx.code === 0);
+  // sliders take the chosen color (rainbow / colorless effects keep the app's purple)
+  $(".settings").style.setProperty("--fill", fx.hasColor && !ui.rainbow ? ui.color : "#a64dff");
+  $("#speed").value = ui.speed; $("#speed").style.setProperty("--p", ui.speed * 50 + "%");
+  $("#speedVal").textContent = ui.speed * 50 + "%";
+  $("#bright").value = ui.brightness; $("#bright").style.setProperty("--p", ui.brightness * 10 + "%");
+  $("#brightVal").textContent = ui.brightness * 10 + "%";
+  $("#fxTag").innerHTML = `${fx.name}<small>превью</small>`;
+  document.documentElement.style.setProperty("--glow", ui.rainbow ? "#a64dff" : fx.code === 0 ? "#222" : ui.color);
+  renderEffects();
+  if (redrawSwatches) renderSwatches();
+}
+
+$("#rainbow").onclick = () => { ui.rainbow = !ui.rainbow; syncRgb(); };
+$("#autorun").onclick = () => post({ type: "autostart", on: !S.autostart });
+$("#speed").oninput = e => { ui.speed = +e.target.value; syncRgb(false); }; // the board has 3 speeds: 0 / 50 / 100 %
+$("#bright").oninput = e => { ui.brightness = +e.target.value; syncRgb(false); };
+$("#apply").onclick = () => post({ type: "rgb", effect: ui.effect, color: ui.color, rainbow: ui.rainbow, speed: ui.speed, brightness: ui.brightness });
+$("#undo").onclick = () => post({ type: "rgbUndo" });
+
+/* LED strip preview: an approximation of each hardware effect */
+const N = 40, canvas = $("#leds"), ctx = canvas.getContext("2d");
+function led(code, i, t, base, rainbow) {
+  const pos = i / N, col = rainbow ? hsv(pos * 360 + t * 70) : base, k = v => col.map(c => c * v);
+  const flash = (p, on) => p % 1 < on;
+  switch (code) {
+    case 0: return [0, 0, 0];
+    case 1: return col;
+    case 2: return k(.12 + .88 * (.5 - .5 * Math.cos(t * 2.2)));
+    case 3: return k(flash(t * 1.6, .5) ? 1 : 0);
+    case 4: { const p = t * 1.1 % 1; return k(p < .08 || (p > .18 && p < .26) ? 1 : 0); }
+    case 5: return k(Math.sin(t * 31 + i * .2) * Math.sin(t * 7.3) > .55 ? 1 : .04);
+    case 7: { const d = (t * 22 % (N + 14)) - i; return k(d >= 0 && d < 12 ? (1 - d / 12) ** 2 : 0); }
+    case 17: { const a = (t * 22 % (N + 12)) - i, b = i - (N - t * 22 % (N + 12)); const v = Math.max(a >= 0 && a < 10 ? (1 - a / 10) ** 2 : 0, b >= 0 && b < 10 ? (1 - b / 10) ** 2 : 0); return hsv(t * 90 + pos * 120).map(c => c * v); }
+    case 15: return hsv(pos * 360 + t * 140);
+    case 35: { const p = t * 1.1 % 1; return hsv(pos * 360 + t * 90).map(c => c * (p < .08 || (p > .18 && p < .26) ? 1 : .05)); }
+    case 16: return hsv(Math.floor(pos * 6) * 60 + t * 50);
+    case 18: return hsv(t * 60).map(c => c * (.25 + .75 * Math.abs(Math.sin(t * 2.4))));
+    case 19: return k(flash(t * 3.5, .35) ? 1 : 0);
+    case 20: { const h = Math.floor(t * 9) % N; return i === h ? hsv(t * 40) : hsv(t * 40).map(c => c * .07); }
+    case 21: return k(.2 + .8 * Math.abs(Math.sin(t * 3.2)));
+    case 22: return hsv(t * 70);
+    case 23: return k(.5 + .5 * Math.sin(pos * 14 - t * 5));
+    case 24: return k((i + Math.floor(t * 10)) % 4 === 0 ? 1 : .07);
+    case 26: return hsv(pos * 360 - t * 140);
+    case 29: return hsv(t * 120).map(c => c * (flash(t * 2, .5) ? 1 : 0));
+    case 27: { const c = (Math.sin(t * 2.6) * .5 + .5) * (N - 1), d = Math.abs(i - c); return k(d < 6 ? (1 - d / 6) ** 1.5 : .03); }
+    case 36: { const n = Math.floor(t * 12 % (N + 10)); return k(i < n ? 1 : .05); }
+    case 38: { const f = .55 + .45 * Math.sin(t * 17 + i * 1.7) * Math.sin(t * 5.1 + i * .6); return [255 * f, 70 * f * f + 20 * f, 8 * f]; }
+    default: return hsv(pos * 360 + t * 90);
+  }
+}
+function draw(ms) {
+  const w = canvas.clientWidth, h = canvas.clientHeight, dpr = devicePixelRatio;
+  if (!w) return requestAnimationFrame(draw); // lighting page hidden
+  if (canvas.width !== w * dpr) { canvas.width = w * dpr; canvas.height = h * dpr; }
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0); ctx.clearRect(0, 0, w, h);
+  const t = ms / 1000 * [.55, 1, 1.8][ui.speed], fx = fxOf(ui.effect), base = hex2rgb(ui.color), br = ui.brightness / 10;
+  const pad = 70, gap = (w - pad * 2) / (N - 1), y = h / 2 + 12;
+  ctx.globalCompositeOperation = "lighter";
+  for (let i = 0; i < N; i++) {
+    const [r, g, b] = (fx ? led(fx.code, i, t, base, ui.rainbow) : [0, 0, 0]).map(c => Math.round(c * br));
+    const x = pad + i * gap, glow = ctx.createRadialGradient(x, y, 0, x, y, 34);
+    glow.addColorStop(0, `rgba(${r},${g},${b},.55)`); glow.addColorStop(1, "rgba(0,0,0,0)");
+    ctx.fillStyle = glow; ctx.fillRect(x - 34, y - 34, 68, 68);
+  }
+  ctx.globalCompositeOperation = "source-over";
+  for (let i = 0; i < N; i++) {
+    const [r, g, b] = (fx ? led(fx.code, i, t, base, ui.rainbow) : [0, 0, 0]).map(c => Math.round(c * br));
+    ctx.fillStyle = `rgb(${Math.max(r, 28)},${Math.max(g, 30)},${Math.max(b, 42)})`;
+    ctx.beginPath(); ctx.roundRect(pad + i * gap - 4, y - 7, 8, 14, 3); ctx.fill();
+  }
+  requestAnimationFrame(draw);
+}
+requestAnimationFrame(draw);
+
+/* ---------- fans page ---------- */
+const ICONS = {
+  user: '<path d="M6 3h12v18l-6-4-6 4z"/>',
+  add: '<circle cx="12" cy="12" r="9"/><path d="M12 8v8M8 12h8"/>',
+  del: '<path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/>',
+  silent: '<path d="M11 20A7 7 0 0 1 9.8 6.1C15.5 5 17 4.5 19 2c1 2 2 4.2 1 8-1.5 5.7-5.2 10-9 10z"/><path d="M2 21c0-3 1.9-5.4 5-6"/>',
+  balance: '<path d="M12 3v18M5 7h14M5 7l-3 7a4 4 0 0 0 6 0L5 7zM19 7l-3 7a4 4 0 0 0 6 0l-3-7z"/>',
+  max: '<path d="M13 2L4 14h7l-1 8 9-12h-7l1-8z"/>',
+  bios: '<rect x="5" y="5" width="14" height="14" rx="2"/><path d="M9 9h6v6H9zM9 2v3M15 2v3M9 19v3M15 19v3M2 9h3M2 15h3M19 9h3M19 15h3"/>',
+};
+const ROTOR = '<svg class="rotor" viewBox="0 0 48 48" fill="currentColor"><circle cx="24" cy="24" r="22" fill="none" stroke="rgba(255,255,255,.1)" stroke-width="2"/>' +
+  [0, 72, 144, 216, 288].map(a => `<path transform="rotate(${a} 24 24)" d="M24 20c1-7 5-13 10-13 3 0 3 4 0 7-3 4-6 5-10 6z" opacity=".9"/>`).join("") +
+  '<circle cx="24" cy="24" r="5" fill="#0a0b12" stroke="currentColor" stroke-width="2"/></svg>';
+
+const svgIcon = name => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">${ICONS[name] ?? ""}</svg>`;
+const esc = s => s.replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
+
+function renderPresets() {
+  const box = $("#presets"); box.innerHTML = "";
+  for (const p of S.presets) {
+    const b = el("div", "preset" + (p.id === S.preset ? " on" : ""), `${svgIcon(p.user ? "user" : p.id)}<b>${esc(p.name)}</b><small>${esc(p.hint)}</small>`);
+    b.onclick = () => post({ type: "preset", id: p.id });
+    if (p.user) {
+      const del = el("button", "del", svgIcon("del")); del.title = "Удалить профиль";
+      del.onclick = e => { e.stopPropagation(); if (confirm(`Удалить профиль «${p.name}»?`)) post({ type: "deleteProfile", id: p.id }); };
+      b.append(del);
+    }
+    box.append(b);
+  }
+  // "save current settings as my profile" card: click -> name field -> save
+  const add = el("div", "preset add", `${svgIcon("add")}<b>Сохранить текущие</b><small>как свой профиль</small>`);
+  add.onclick = () => {
+    if (add.querySelector("input")) return;
+    const n = S.presets.filter(p => p.user).length + 1;
+    add.innerHTML = `<b style="margin-bottom:8px">Имя профиля</b><input maxlength="40" value="Мой профиль ${n}"><button class="go">Сохранить</button>`;
+    const input = add.querySelector("input"), save = () => input.value.trim() && post({ type: "saveProfile", name: input.value.trim() });
+    input.focus(); input.select();
+    input.onkeydown = e => { if (e.key === "Enter") save(); if (e.key === "Escape") renderPresets(); };
+    add.querySelector(".go").onclick = e => { e.stopPropagation(); save(); };
+  };
+  box.append(add);
+}
+
+const tempLabel = t => (t.hw.includes("Intel") || t.hw.includes("AMD") ? "CPU · " : "Плата · ") + t.name;
+const parseCurve = s => s.trim().split(/\s+/).map(p => p.split(":").map(Number));
+const fmtCurve = pts => pts.map(([t, p]) => `${Math.round(t)}:${Math.round(p)}`).join(" ");
+
+function renderFans() {
+  const box = $("#fanList"); box.innerHTML = "";
+  if (!S.fans.length) {
+    box.append(el("div", "card empty", S.admin
+      ? "<b>Кулеры платы не найдены</b>Проверь, что установлен драйвер PawnIO (winget install namazso.PawnIO), и перезапусти программу."
+      : "<b>Нужны права администратора</b>Запусти RgbFanControl.exe заново — Windows спросит разрешение. Без него кулеры платы не видны."));
+    return;
+  }
+  for (const f of S.fans) box.append(fanCard(f));
+}
+
+// Big "NN %" readout + slider from min to 100 %; onPick(value) fires when the slider is released.
+function percentCtl(min, val, note, onPick) {
+  const box = el("div", "pump-ctl");
+  const step = (100 - min) / 5, marks = [0, 1, 2, 3, 4, 5].map(i => Math.round(min + i * step));
+  box.innerHTML = `<div class="pump-val"><b></b><span>%</span><small>${note}</small></div>
+    <input type="range" class="pump-range" min="${min}" max="100" step="1">
+    <div class="pump-scale">${marks.map(v => `<span>${v}</span>`).join("")}</div>`;
+  const range = box.querySelector("input"), num = box.querySelector("b");
+  box.set = v => { val = Math.min(100, Math.max(min, Math.round(v))); range.value = val; num.textContent = val; range.style.setProperty("--p", (val - min) / (100 - min) * 100 + "%"); };
+  box.get = () => val;
+  range.oninput = () => { box.set(+range.value); dragging = true; };
+  range.onchange = () => { dragging = false; onPick(val); };
+  box.set(val);
+  return box;
+}
+
+// Pump: one fixed speed, 50..100 % (the app also never lets it below 50 %).
+function pumpCard(f) {
+  const card = el("div", "card fan"); card.dataset.id = f.id;
+  const pts = parseCurve(f.curve);
+  card.innerHTML = `
+    <div class="fan-head">${ROTOR}<div><div class="name">Помпа</div><div class="sub" data-k="duty">—</div></div>
+      <div class="rpm"><b data-k="rpm">—</b><small>ОБ/МИН</small></div></div>
+    <div class="fan-ctl"><div class="seg" data-k="mode"><button data-v="bios">BIOS</button><button data-v="curve">Скорость</button></div></div>
+    <div class="fan-foot"><span></span><span class="err" data-k="err"></span></div>`;
+  const send = () => post({ type: "fan", id: f.id, mode: f.mode, sensor: f.sensor, curve: `0:${ctl.get()}` });
+  const ctl = percentCtl(50, pts.length === 1 ? pts[0][1] : pts[pts.length - 1][1], "постоянная скорость<br>не ниже 50 %", send);
+  card.querySelector(".fan-foot").before(ctl);
+  const setMode = m => {
+    f.mode = m;
+    card.querySelectorAll("[data-k=mode] button").forEach(b => b.classList.toggle("on", b.dataset.v === m));
+    ctl.classList.toggle("dis", m !== "curve");
+  };
+  card.querySelectorAll("[data-k=mode] button").forEach(b => b.onclick = () => { setMode(b.dataset.v); send(); });
+  setMode(f.mode);
+  return card;
+}
+
+function fanCard(f) {
+  if (f.pump) return pumpCard(f);
+  const card = el("div", "card fan"); card.dataset.id = f.id;
+  card.innerHTML = `
+    <div class="fan-head">${ROTOR}<div><div class="name">${f.name}</div><div class="sub" data-k="duty">—</div></div>
+      <div class="rpm"><b data-k="rpm">—</b><small>ОБ/МИН</small></div></div>
+    <div class="fan-ctl"><div class="seg" data-k="mode"><button data-v="bios">BIOS</button><button data-v="curve">Кривая</button><button data-v="pct">Процент</button></div><select data-k="sensor"></select></div>
+    <svg class="curve" viewBox="0 0 400 180" preserveAspectRatio="none"></svg>
+    <div class="fan-foot"><span data-k="curve"></span><span class="err" data-k="err"></span></div>`;
+  const sel = card.querySelector("select");
+  for (const t of S.temps) { const o = el("option", null, tempLabel(t)); o.value = t.id; sel.append(o); }
+  sel.value = f.sensor;
+  let pts = parseCurve(f.curve);
+  // "Процент" is a one-point curve for the app: fixed speed, still 100 % at 90 °C by the sensor above.
+  let ui_mode = f.mode === "curve" && pts.length === 1 ? "pct" : f.mode;
+  const pct = percentCtl(10, pts.length === 1 ? pts[0][1] : 50, "постоянная скорость<br>при 90 °C — 100 %", () => send());
+  card.querySelector(".curve").after(pct);
+  const send = () => post({ type: "fan", id: f.id, mode: f.mode, sensor: sel.value, curve: ui_mode === "pct" ? `0:${pct.get()}` : fmtCurve(pts) });
+  const setMode = m => {
+    if (m === "curve" && pts.length === 1) { pts = parseCurve("35:35 55:50 70:75 80:100"); paint(); }
+    ui_mode = m; f.mode = m === "bios" ? "bios" : "curve";
+    card.querySelectorAll("[data-k=mode] button").forEach(b => b.classList.toggle("on", b.dataset.v === m));
+    card.querySelector(".curve").style.display = m === "pct" ? "none" : "";
+    card.querySelector(".curve").classList.toggle("dis", m !== "curve");
+    pct.style.display = m === "pct" ? "" : "none";
+    card.querySelector("[data-k=curve]").style.visibility = m === "pct" ? "hidden" : "";
+    sel.classList.toggle("dis", m === "bios");
+  };
+  card.querySelectorAll("[data-k=mode] button").forEach(b => b.onclick = () => { setMode(b.dataset.v); send(); });
+  sel.onchange = send;
+
+  // curve editor: x = 20..100 °C, y = 0..100 %
+  const svg = card.querySelector(".curve"), W = 400, H = 180, L = 30, R = 10, T = 12, B = 22;
+  const X = t => L + (Math.min(Math.max(t, 20), 100) - 20) / 80 * (W - L - R), Y = p => T + (1 - p / 100) * (H - T - B);
+  const fromX = x => 20 + (x - L) / (W - L - R) * 80, fromY = y => (1 - (y - T) / (H - T - B)) * 100;
+  const local = e => { const r = svg.getBoundingClientRect(); return [(e.clientX - r.left) / r.width * W, (e.clientY - r.top) / r.height * H]; };
+  const gid = "g" + Math.random().toString(36).slice(2);
+  function paint() {
+    const xs = [[20, pts[0][1]], ...pts, [100, pts[pts.length - 1][1]]];
+    const line = xs.map(([t, p]) => `${X(t)},${Y(p)}`).join(" ");
+    let g = `<defs><linearGradient id="${gid}" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#a64dff" stop-opacity=".45"/><stop offset="1" stop-color="#a64dff" stop-opacity="0"/></linearGradient>
+      <linearGradient id="${gid}l" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#2fd4ff"/><stop offset=".5" stop-color="#a64dff"/><stop offset="1" stop-color="#ff3d77"/></linearGradient></defs><g class="grid">`;
+    for (let t = 20; t <= 100; t += 20) g += `<line x1="${X(t)}" x2="${X(t)}" y1="${T}" y2="${H - B}"/><text x="${X(t)}" y="${H - 6}" text-anchor="middle">${t}°</text>`;
+    for (let p = 0; p <= 100; p += 25) g += `<line x1="${L}" x2="${W - R}" y1="${Y(p)}" y2="${Y(p)}"/><text x="${L - 6}" y="${Y(p) + 3}" text-anchor="end">${p}</text>`;
+    g += `</g><polygon points="${X(20)},${Y(0)} ${line} ${X(100)},${Y(0)}" fill="url(#${gid})"/>
+      <polyline points="${line}" fill="none" stroke="url(#${gid}l)" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"/>
+      <g data-k="now"></g>`;
+    pts.forEach(([t, p], i) => g += `<circle class="pt" data-i="${i}" cx="${X(t)}" cy="${Y(p)}" r="6"/>`);
+    svg.innerHTML = g;
+    card.querySelector("[data-k=curve]").textContent = fmtCurve(pts);
+    paintNow();
+  }
+  function paintNow() {
+    const lv = live.fans[f.id], g = svg.querySelector("[data-k=now]");
+    if (!g || !lv || lv.temp == null || f.mode !== "curve") { if (g) g.innerHTML = ""; return; }
+    const x = X(lv.temp), y = Y(lv.duty ?? 0);
+    g.innerHTML = `<line x1="${x}" x2="${x}" y1="${T}" y2="${H - B}" stroke="#fff" stroke-opacity=".35" stroke-dasharray="3 4"/>
+      <circle cx="${x}" cy="${y}" r="9" fill="#fff" fill-opacity=".12"/><circle cx="${x}" cy="${y}" r="4" fill="#fff"/>`;
+  }
+  card.paintNow = paintNow;
+
+  let drag = -1;
+  svg.addEventListener("pointerdown", e => {
+    if (e.target.classList.contains("pt")) { drag = +e.target.dataset.i; dragging = true; svg.setPointerCapture(e.pointerId); }
+  });
+  svg.addEventListener("pointermove", e => {
+    if (drag < 0) return;
+    const [x, y] = local(e);
+    const lo = drag > 0 ? pts[drag - 1][0] + 1 : 0, hi = drag < pts.length - 1 ? pts[drag + 1][0] - 1 : 100;
+    pts[drag] = [Math.round(Math.min(Math.max(fromX(x), lo), hi)), Math.round(Math.min(Math.max(fromY(y), 0), 100))];
+    paint();
+  });
+  svg.addEventListener("pointerup", () => { if (drag >= 0) { drag = -1; dragging = false; send(); } });
+  svg.addEventListener("dblclick", e => {
+    if (e.target.classList.contains("pt")) {
+      if (pts.length > 1) pts.splice(+e.target.dataset.i, 1);
+    } else {
+      const [x, y] = local(e), t = Math.round(fromX(x));
+      if (pts.some(p => p[0] === t)) return;
+      pts.push([t, Math.round(Math.min(Math.max(fromY(y), 0), 100))]); pts.sort((a, b) => a[0] - b[0]);
+    }
+    paint(); send();
+  });
+  paint(); setMode(ui_mode);
+  return card;
+}
+
+function renderTemps() {
+  const box = $("#tempList"); box.innerHTML = "";
+  for (const t of S.temps) {
+    const c = el("div", "card temp", `<div class="top"><span>${tempLabel(t)}</span><b data-t="${t.id}">—</b></div><div class="bar"><i data-b="${t.id}" style="width:0"></i></div>`);
+    box.append(c);
+  }
+}
+
+/* ---------- temperature color ---------- */
+function renderTempRgb() {
+  const t = S.tempRgb ?? { enabled: false, min: 40, max: 85 };
+  $("#trOn").classList.toggle("on", t.enabled);
+  $(".temprgb").classList.toggle("off", !t.enabled);
+  if (document.activeElement !== $("#trMin")) $("#trMin").value = t.min;
+  if (document.activeElement !== $("#trMax")) $("#trMax").value = t.max;
+  paintTempMarker();
+}
+function paintTempMarker() {
+  const t = S.tempRgb, cpu = cpuNow();
+  const i = $("#trNow"); if (!t || cpu == null) { i.style.display = "none"; return; }
+  const k = Math.min(1, Math.max(0, (cpu - t.min) / Math.max(1, t.max - t.min)));
+  Object.assign(i.style, { display: "", left: k * 100 + "%", background: `hsl(${220 * (1 - k)} 100% 50%)` });
+  $("#trNowVal").textContent = Math.round(cpu) + " °C";
+}
+const sendTempRgb = on => post({ type: "tempRgb", enabled: on, min: +$("#trMin").value, max: +$("#trMax").value });
+$("#trOn").onclick = () => sendTempRgb(!S.tempRgb?.enabled);
+$("#trMin").onchange = $("#trMax").onchange = () => sendTempRgb(!!S.tempRgb?.enabled);
+
+/* ---------- night mode ---------- */
+function renderNight() {
+  const n = S.night ?? { enabled: false, from: "23:00", to: "08:00", preset: "silent", rgbOff: true, lcdOff: true };
+  $("#nOn").classList.toggle("on", n.enabled);
+  $("#nRgb").classList.toggle("on", n.rgbOff);
+  $("#nLcd").classList.toggle("on", n.lcdOff);
+  $("#nFrom").value = n.from; $("#nTo").value = n.to;
+  const sel = $("#nPreset"); sel.innerHTML = "";
+  for (const p of S.presets) { const o = el("option", null, esc(p.name)); o.value = p.id; sel.append(o); }
+  sel.value = n.preset;
+  document.querySelectorAll(".night-card .row:not(:first-child)").forEach(r => r.style.opacity = n.enabled ? "" : ".4");
+  $("#nightPill").className = "pill " + (S.nightActive ? "ok" : "");
+  $("#nightPill").textContent = !n.enabled ? "Выключен" : S.nightActive ? `Сейчас ночь · до ${n.to}` : `Ждёт ${n.from}`;
+}
+function sendNight(change) {
+  const n = { ...S.night, ...change };
+  post({ type: "night", enabled: n.enabled, from: $("#nFrom").value || n.from, to: $("#nTo").value || n.to, preset: $("#nPreset").value || n.preset, rgbOff: n.rgbOff, lcdOff: n.lcdOff });
+}
+$("#nOn").onclick = () => sendNight({ enabled: !S.night.enabled });
+$("#nRgb").onclick = () => sendNight({ rgbOff: !S.night.rgbOff });
+$("#nLcd").onclick = () => sendNight({ lcdOff: !S.night.lcdOff });
+$("#nFrom").onchange = $("#nTo").onchange = $("#nPreset").onchange = () => sendNight({});
+
+/* ---------- fan check ---------- */
+$("#fcStart").onclick = () => {
+  if (confirm("Проверка займёт около минуты: все кулеры, кроме помпы, пройдут от 100 % до 0 % — будет шумно, потом станет тихо. Если процессор нагреется до 80 °C, проверка прервётся. Начать?"))
+    post({ type: "fanCheck" });
+};
+function renderFanCheck(progress) {
+  const box = $("#fanCheckBox");
+  $("#fcStart").disabled = S.checking || !!progress;
+  if (progress) {
+    box.innerHTML = `<div class="card fc"><div class="fc-head"><b>Проверяю кулеры…</b><small>шаг ${progress.step} из ${progress.of} · все на ${progress.duty} %</small></div>
+      <div class="progress"><i style="width:${progress.step / progress.of * 100}%"></i><span>не трогай компьютер под нагрузкой ~${(progress.of - progress.step + 1) * 6} с</span></div></div>`;
+    return;
+  }
+  const r = S.fanCheck;
+  if (!r) { box.innerHTML = ""; return; }
+  const items = r.fans.map(f => {
+    const tag = !f.connected ? `<span class="tag off">не подключён</span>`
+      : f.stops ? `<span class="tag ok">останавливается на 0 %</span>` : `<span class="tag warn">крутится даже на 0 %</span>`;
+    const lines = !f.connected ? "на 100 % оборотов нет — разъём пустой"
+      : `макс. ${f.maxRpm} об/мин<br>` + (f.minDuty != null ? `крутится от ${f.minDuty} %` + (f.stops ? ` — ниже встаёт` : ``) : ``);
+    return `<div class="fc-item"><b>${esc(f.name)}</b>${tag}<span>${lines}</span></div>`;
+  }).join("");
+  box.innerHTML = `<div class="card fc"><div class="fc-head"><b>Проверка кулеров</b><small>${r.abort ? "прервана: " + esc(r.abort) : "в " + r.at}</small></div><div class="fc-grid">${items}</div>
+    ${S.canSaveCheck ? `<div class="fc-save"><button class="primary" id="fcSave">Сохранить как профиль</button><small>«Тихий по проверке»: тихая кривая, но каждый кулер не ниже своего минимума +5 %, чтобы не вставал. Пустые разъёмы — BIOS, помпа как сейчас.</small></div>` : ""}</div>`;
+  $("#fcSave")?.addEventListener("click", () => post({ type: "saveCheckProfile" }));
+}
+
+/* ---------- AIO screen ---------- */
+function renderLcd() {
+  const L = S.lcd ?? { items: [] };
+  document.documentElement.style.setProperty("--ar", L.width ? `${L.width} / ${L.height}` : "4 / 3");
+  $("#lcdPill").className = "pill " + (L.connected && !L.error ? "ok" : "bad");
+  $("#lcdPill").textContent = L.error ? L.error : L.connected ? `Подключён · ${L.width}×${L.height}` : "Экран не найден (или открыт TRCC)";
+  const cur = L.items.find(i => i.id === L.current);
+  const now = $("#lcdNowImg");
+  now.innerHTML = cur ? `<i style="background-image:url('${cur.thumb}')"></i>` : "логотип";
+  // preview = what the screen shows: rotated, and shrunk to fit when 90/270 swaps the sides
+  const rot = L.rotation ?? 0, fit = rot % 180 ? Math.min(L.width / L.height, L.height / L.width) || .75 : 1;
+  now.querySelector("i")?.style.setProperty("transform", `rotate(${rot}deg) scale(${fit})`);
+  document.querySelectorAll("#lcdRot button").forEach(b => b.classList.toggle("on", +b.dataset.v === rot));
+  $("#lcdNowName").textContent = cur ? cur.name : "Логотип водянки";
+  $("#lcdNowHint").textContent = cur ? "сейчас на экране" : "ничего не выбрано";
+  $("#bounceRow").style.display = cur ? "" : "none";
+  $("#bounce").classList.toggle("on", !!cur?.bounce);
+  $("#bounce").onclick = () => cur && post({ type: "lcdBounce", id: cur.id, on: !cur.bounce });
+  const grid = $("#lcdGrid"); grid.innerHTML = "";
+  if (!L.items.length) grid.append(el("div", "card empty", "<b>Пока пусто</b>Добавь фото, GIF или видео."));
+  for (const it of L.items) {
+    const t = el("div", "tile" + (it.id === L.current ? " on" : ""), `<div class="thumb" style="background-image:url('${it.thumb}')"></div><b>${esc(it.name)}</b><small>${it.id === L.current ? "на экране" : "показать"}</small>${it.bounce ? `<span class="pp" title="туда-обратно">⇄</span>` : ""}`);
+    t.onclick = () => post({ type: "lcdPlay", id: it.id });
+    const del = el("button", "del", svgIcon("del")); del.title = "Удалить";
+    del.onclick = e => { e.stopPropagation(); if (confirm(`Удалить «${it.name}»?`)) post({ type: "lcdDelete", id: it.id }); };
+    t.append(del); grid.append(t);
+  }
+}
+document.querySelectorAll("#lcdRot button").forEach(b => b.onclick = () => post({ type: "lcdRotate", deg: +b.dataset.v }));
+$("#lcdOff").onclick = () => post({ type: "lcdOff" });
+
+const b64 = async blob => { const u = new Uint8Array(await blob.arrayBuffer()); let s = ""; for (let i = 0; i < u.length; i += 0x8000) s += String.fromCharCode(...u.subarray(i, i + 0x8000)); return btoa(s); };
+
+// Photo / GIF / video -> JPEG frames at the screen size (cover + center crop), sent to the app one by one.
+async function lcdAddFile(file) {
+  const L = S.lcd;
+  if (!L?.connected) return toast("Экран водянки не найден", true);
+  const W = L.width, H = L.height, cv = el("canvas"), ctx = cv.getContext("2d");
+  cv.width = W; cv.height = H;
+  const draw = (src, sw, sh) => { const k = Math.max(W / sw, H / sh); ctx.fillStyle = "#000"; ctx.fillRect(0, 0, W, H); ctx.drawImage(src, (W - sw * k) / 2, (H - sh * k) / 2, sw * k, sh * k); };
+  const jpeg = () => new Promise(r => cv.toBlob(r, "image/jpeg", .9));
+  const box = $("#lcdActions"), bar = $("#lcdProgBar"), txt = $("#lcdProgText");
+  const progress = (p, s) => { bar.style.width = p * 100 + "%"; txt.textContent = s; };
+  let thumb = null, count = 0;
+  const frame = async delay => { if (!thumb) thumb = await b64(await new Promise(r => cv.toBlob(r, "image/png"))); post({ type: "lcdFrame", jpeg: await b64(await jpeg()), delay: Math.round(delay) }); count++; };
+  box.classList.add("busy"); progress(0, "Готовлю…");
+  try {
+    post({ type: "lcdBegin" });
+    if (file.type.startsWith("video/")) {
+      const v = el("video"); v.muted = true; v.preload = "auto"; v.src = URL.createObjectURL(file);
+      await new Promise((ok, bad) => { v.onloadeddata = ok; v.onerror = () => bad(new Error("видео не открывается (кодек?)")); });
+      const fps = 24, dur = Math.min(v.duration || 0, 60); // shortcut: first 60 s at 24 fps (<= 1440 frames), enough for a loop
+      for (let t = 0; t < dur; t += 1 / fps) {
+        await new Promise(r => { v.onseeked = r; v.currentTime = t; });
+        draw(v, v.videoWidth, v.videoHeight); await frame(1000 / fps);
+        progress(t / dur, `Видео: ${Math.round(t / dur * 100)} %`);
+      }
+      URL.revokeObjectURL(v.src);
+    } else if (/gif|webp|png/.test(file.type) && "ImageDecoder" in window) {
+      const dec = new ImageDecoder({ data: await file.arrayBuffer(), type: file.type });
+      await dec.tracks.ready;
+      const n = Math.min(dec.tracks.selectedTrack.frameCount, 3000);
+      for (let i = 0; i < n; i++) {
+        const { image } = await dec.decode({ frameIndex: i });
+        draw(image, image.displayWidth, image.displayHeight);
+        await frame(n === 1 ? 1000 : Math.max(20, (image.duration ?? 100000) / 1000)); image.close();
+        progress((i + 1) / n, `Кадры: ${i + 1} из ${n}`);
+      }
+    } else {
+      const img = await createImageBitmap(file);
+      draw(img, img.width, img.height); await frame(1000);
+    }
+    if (!count) throw new Error("в файле нет кадров");
+    progress(1, "Сохраняю…");
+    post({ type: "lcdEnd", name: file.name.replace(/\.[^.]+$/, ""), thumb });
+  } catch (e) {
+    toast("Не получилось: " + e.message, true);
+  } finally {
+    box.classList.remove("busy");
+  }
+}
+$("#lcdFile").onchange = e => { const f = e.target.files[0]; e.target.value = ""; if (f) lcdAddFile(f); };
+
+/* ---------- messages from the app ---------- */
+function onInit(m) {
+  S = m;
+  $("#board").textContent = m.board;
+  $("#adminPill").className = "pill " + (m.admin ? "ok" : "bad");
+  $("#adminPill").textContent = m.admin ? "Права админа" : "Без прав админа";
+  $("#autorun").classList.toggle("on", !!m.autostart);
+  if (m.rgb) Object.assign(ui, { effect: m.rgb.effect, color: m.rgb.color.toLowerCase(), rainbow: m.rgb.rainbow, speed: m.rgb.speed, brightness: m.rgb.brightness });
+  syncRgb(); renderPresets(); if (!dragging) renderFans(); renderTemps(); renderLcd();
+  renderTempRgb(); renderNight(); renderFanCheck();
+}
+
+function cpuNow() {
+  const cpu = S.temps.find(t => t.name === "CPU Package") ?? S.temps.find(t => t.hw.includes("Intel") || t.hw.includes("AMD"));
+  return cpu ? live.temps[cpu.id] ?? null : null;
+}
+
+function onTick(m) {
+  live.temps = Object.fromEntries(m.temps.map(t => [t.id, t.value]));
+  live.fans = Object.fromEntries(m.fans.map(f => [f.id, f]));
+  $("#fatal").innerHTML = m.fatal ? `<div class="banner">${m.fatal}</div>` : "";
+  for (const t of S.temps) {
+    const v = live.temps[t.id];
+    const b = document.querySelector(`[data-t="${CSS.escape(t.id)}"]`), bar = document.querySelector(`[data-b="${CSS.escape(t.id)}"]`);
+    if (b) b.textContent = v == null ? "—" : v.toFixed(0) + " °C";
+    if (bar) { bar.style.width = Math.min(100, (v ?? 0)) + "%"; bar.style.backgroundPosition = -Math.min(100, v ?? 0) * 2 + "px 0"; }
+  }
+  const cv = cpuNow();
+  paintTempMarker();
+  $("#cpuTemp").textContent = cv == null ? "—" : Math.round(cv);
+  $("#gaugeArc").setAttribute("stroke-dasharray", `${235.6 * Math.min(1, (cv ?? 0) / 100)} 314.2`);
+  for (const card of document.querySelectorAll(".fan")) {
+    const lv = live.fans[card.dataset.id]; if (!lv) continue;
+    card.querySelector("[data-k=rpm]").textContent = lv.rpm == null ? "—" : Math.round(lv.rpm);
+    card.querySelector("[data-k=duty]").textContent = lv.duty == null ? "—" : `${Math.round(lv.duty)} %` + (lv.temp != null ? ` · ${Math.round(lv.temp)} °C` : "");
+    card.querySelector("[data-k=err]").textContent = lv.error ?? "";
+    const rotor = card.querySelector(".rotor");
+    rotor.classList.toggle("spin", (lv.rpm ?? 0) > 50);
+    rotor.style.setProperty("--d", Math.max(.12, 300 / Math.max(lv.rpm ?? 1, 1)) + "s");
+    if (!dragging) card.paintNow?.();
+  }
+}
+
+let toastTimer;
+function toast(text, error) {
+  const t = $("#toast"); t.textContent = text; t.className = "show" + (error ? " error" : "");
+  clearTimeout(toastTimer); toastTimer = setTimeout(() => t.className = error ? "error" : "", 3200);
+}
+
+window.chrome?.webview?.addEventListener("message", e => {
+  const m = e.data;
+  if (m.type === "init") onInit(m);
+  else if (m.type === "tick") onTick(m);
+  else if (m.type === "toast") toast(m.text, m.error);
+  else if (m.type === "fanCheck") renderFanCheck(m);
+});
+post({ type: "ready" });
+
+// Opened outside the app (plain browser): show demo data so the design can be checked.
+if (!window.chrome?.webview) {
+  const fx = [["Статичный",1,1,0,0],["Дыхание",2,1,0,1],["Мигание",3,1,1,1],["Метеор",7,1,1,1],["Цветное кольцо",15,0,1,1],["Радужная волна",26,0,1,1],["Визор",27,1,1,1],["Огонь",38,0,1,1],["Выключено",0,0,0,0]];
+  const temps = [{ id: "/cpu/0", name: "CPU Package", hw: "Intel Core i7-13700KF" }, { id: "/lpc/0", name: "System", hw: "Nuvoton NCT6687D" }, { id: "/lpc/1", name: "VRM MOS", hw: "Nuvoton NCT6687D" }];
+  const names = ["CPU Fan", "Pump Fan", "System Fan #1", "System Fan #2"], curves = ["20:20 51:39 70:49 91:100", "0:20 20:20 65:75 70:100", "30:29 49:52 70:90 85:100", "0:50"];
+  onInit({ admin: true, autostart: true, preset: "u1", nightActive: false,
+    night: { enabled: true, from: "23:00", to: "08:00", preset: "silent", rgbOff: true, lcdOff: true },
+    tempRgb: { enabled: true, min: 40, max: 85 },
+    canSaveCheck: true,
+    fanCheck: { at: "14:05", fans: [
+      { id: "a", name: "CPU Fan", connected: true, maxRpm: 1980, minDuty: 15, stops: true },
+      { id: "b", name: "System Fan #1", connected: true, maxRpm: 1520, minDuty: 0, stops: false },
+      { id: "c", name: "System Fan #4", connected: false, maxRpm: 0, minDuty: null, stops: false }] }, board: "MEG Z790 ACE (демо)",
+    effects: fx.map(([name, code, c, r, s]) => ({ name, code, hasColor: !!c, hasRainbow: !!r, hasSpeed: !!s })),
+    presets: [["silent","Тихий","Почти не слышно"],["balance","Баланс","Тихо в простое, бодро в нагрузке"],["max","Максимум","Все кулеры на 100 %"],["bios","BIOS","Управляет сама плата"],["u1","Игровой","Свой · 3 по кривой",true]].map(([id, name, hint, user]) => ({ id, name, hint, user: !!user })),
+    temps, fans: names.map((name, i) => ({ id: "/lpc/control/" + i, name, mode: i === 3 ? "bios" : "curve", sensor: "/cpu/0", curve: i === 1 ? "0:75" : i === 2 ? "0:40" : curves[i], pump: i === 1 })),
+    lcd: { connected: true, width: 320, height: 240, current: "trcc-015", rotation: 180,
+      items: ["002", "003", "007", "015"].map(d => ({ id: "trcc-" + d, name: "TRCC " + d, bounce: d === "015", thumb: `file:///C:/TRCCCAP/Data/USBLCD/Theme320240/${d}/Theme.png` })) } });
+  onTick({ temps: [{ id: "/cpu/0", value: 54 }, { id: "/lpc/0", value: 36 }, { id: "/lpc/1", value: 47 }],
+    fans: names.map((n, i) => ({ id: "/lpc/control/" + i, rpm: [980, 2100, 760, 640][i], duty: [41, 63, 47, 50][i], temp: 54 })) });
+}
+</script>
+</body>
+</html>
