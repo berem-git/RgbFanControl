@@ -716,7 +716,7 @@ sealed class MainForm : Form
             try { f.Control.Control.SetDefault(); } catch { /* keep restoring the rest */ }
     }
 
-    void ShowFromTray()
+    public void ShowFromTray()
     {
         LoadWeb();
         Show();

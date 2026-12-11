@@ -13,14 +13,25 @@ static class Program
         var tray = args.Contains("--tray"); // started by Windows at logon: stay in the tray
         if (!first)
         {
-            if (!tray) MessageBox.Show("Программа уже запущена — она в трее.", "RgbFanControl");
+            if (tray) return 1;
+            // Opened again by hand: bring up the running copy's window instead.
+            try { AllowSetForegroundWindow(-1); EventWaitHandle.OpenExisting(ShowEvent).Set(); }
+            catch { MessageBox.Show("Программа уже запущена — она в трее.", "RgbFanControl"); }
             return 1;
         }
 
+        using var show = new EventWaitHandle(false, EventResetMode.AutoReset, ShowEvent);
         ApplicationConfiguration.Initialize();
-        Application.Run(new MainForm(startHidden: tray));
+        var form = new MainForm(startHidden: tray);
+        ThreadPool.RegisterWaitForSingleObject(show, (_, _) => { if (form.IsHandleCreated) form.BeginInvoke(form.ShowFromTray); }, null, -1, false);
+        Application.Run(form);
         return 0;
     }
+
+    const string ShowEvent = "RgbFanControl.Show";
+
+    // The new copy got focus from the user's click; this lets the running copy take it, or its window opens behind others.
+    [System.Runtime.InteropServices.DllImport("user32.dll")] static extern bool AllowSetForegroundWindow(int processId);
 
     /// <summary>Handshake with the AIO screen and play a .zt for 6 s: dev check on real hardware.</summary>
     static int LcdProbe(string zt)
