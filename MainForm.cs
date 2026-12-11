@@ -1,4 +1,6 @@
+using System.IO.Compression;
 using System.Runtime.InteropServices;
+using Microsoft.Win32;
 using System.Security.Principal;
 using System.Text.Json;
 using LibreHardwareMonitor.Hardware;
@@ -59,7 +61,11 @@ sealed class MainForm : Form
     NightMode night = new();
     bool nightActive;
     FanRule[] dayRules = [];
-    string? dayPreset, dayLcd; // what night mode replaced, put back in the morning
+    string? dayPreset; // what night mode replaced, put back in the morning
+    bool darkLock = true, locked, asleep; // lights off while the PC is locked or sleeping
+    bool rgbDark, lcdDark;                 // what is switched off right now (by night or lock)
+    string? lcdBeforeDark;                 // screen item to bring back when it lights up again
+    readonly Dictionary<string, Smoother> smooth = [];
     TempRgb tempRgb = new();
     (byte, byte, byte)? liveColor; // last temperature color written to the board
     byte[]? rgbBoot;               // board lighting at app start, for when no look was ever applied here
@@ -96,6 +102,8 @@ sealed class MainForm : Form
             catch (Exception e) { notice ??= e.Message; }
         timer.Tick += (_, _) => Tick();
         timer.Start();
+        SystemEvents.SessionSwitch += OnSession;
+        SystemEvents.PowerModeChanged += OnPower;
         if (!startHidden) LoadWeb();
     }
 
@@ -237,7 +245,12 @@ sealed class MainForm : Form
                 Rpm = c.Hardware.Sensors.FirstOrDefault(s => s.SensorType == SensorType.Fan && s.Index == c.Index),
                 Sensor = cpu?.Identifier.ToString() ?? "",
             });
+        LoadConfig();
+    }
 
+    /// <summary>config.json → fans, profiles, lighting, screen, schedules. At start and after restoring a backup.</summary>
+    void LoadConfig()
+    {
         Config? saved = null;
         try { if (File.Exists(ConfigPath)) saved = JsonSerializer.Deserialize<Config>(File.ReadAllText(ConfigPath), Json); }
         catch (Exception e) { notice = "config.json не читается, включил «Баланс»: " + e.Message; }
@@ -254,7 +267,52 @@ sealed class MainForm : Form
         autostart = saved.Autostart;
         night = saved.Night ?? new();
         tempRgb = saved.TempColor ?? new();
+        darkLock = saved.DarkWhenLocked;
         ApplyRules(saved.Fans);
+    }
+
+    /// <summary>Settings + screen library into one zip, e.g. before reinstalling Windows.</summary>
+    void Backup()
+    {
+        using var dlg = new SaveFileDialog { Filter = "Копия RgbFanControl (*.zip)|*.zip", FileName = $"RgbFanControl {DateTime.Now:yyyy-MM-dd}.zip" };
+        if (dlg.ShowDialog(this) != DialogResult.OK) return;
+        Save();
+        using (var zip = new ZipArchive(File.Create(dlg.FileName), ZipArchiveMode.Create))
+        {
+            zip.CreateEntryFromFile(ConfigPath, "config.json");
+            foreach (var it in lcdItems)
+                foreach (var ext in new[] { ".zt", ".png" })
+                    if (Path.Combine(LcdPlayer.Dir, it.Id + ext) is var p && File.Exists(p))
+                        zip.CreateEntryFromFile(p, "lcd/" + it.Id + ext, CompressionLevel.NoCompression); // JPEG frames don't shrink
+        }
+        Toast($"Копия сохранена: {Path.GetFileName(dlg.FileName)} · {new FileInfo(dlg.FileName).Length / 1024 / 1024.0:0.#} МБ");
+    }
+
+    /// <summary>Replaces the settings with a backup and applies them now; screen files from it are added to the library.</summary>
+    void Restore()
+    {
+        using var dlg = new OpenFileDialog { Filter = "Копия RgbFanControl (*.zip)|*.zip" };
+        if (dlg.ShowDialog(this) != DialogResult.OK) return;
+        using var zip = ZipFile.OpenRead(dlg.FileName);
+        var entry = zip.GetEntry("config.json") ?? throw new FormatException("это не копия RgbFanControl: в архиве нет config.json");
+        string json;
+        using (var r = new StreamReader(entry.Open())) json = r.ReadToEnd();
+        _ = JsonSerializer.Deserialize<Config>(json, Json) ?? throw new FormatException("config.json в копии пустой");
+        // Only flat lcd/<name>.zt|.png: nothing in the archive may write outside the screen folder.
+        foreach (var e in zip.Entries.Where(e => e.FullName == "lcd/" + e.Name && (e.Name.EndsWith(".zt") || e.Name.EndsWith(".png"))))
+            e.ExtractToFile(Path.Combine(LcdPlayer.Dir, e.Name), overwrite: true);
+        File.WriteAllText(ConfigPath, json);
+
+        nightActive = false; // restored settings start from day; the next tick goes back to night if it is night
+        LoadConfig();
+        lcd!.Rotation = lcdRotation;
+        var bounce = lcdItems.FirstOrDefault(i => i.Id == lcdStart)?.Bounce ?? false;
+        if (lcdDark) lcdBeforeDark = lcdStart; else lcd.Play(lcdStart, bounce);
+        Darkness();
+        if (!rgbDark) RestoreRgbLook();
+        if (admin) Autostart.Set(autostart);
+        Save(); SendInit(); BuildTrayMenu(); Tick();
+        Toast("Настройки восстановлены из " + Path.GetFileName(dlg.FileName));
     }
 
     /// <summary>Fans with a rule run on its curve, all others go back to BIOS.</summary>
@@ -303,6 +361,13 @@ sealed class MainForm : Form
         try
         {
             foreach (var h in AllHardware()) h.Update();
+            var now = Environment.TickCount64;
+            var avg = temps.Where(s => s.Value is float v && !float.IsNaN(v)).ToDictionary(s => s.Identifier.ToString(), s =>
+            {
+                var id = s.Identifier.ToString();
+                if (!smooth.TryGetValue(id, out var sm)) smooth[id] = sm = new Smoother(10_000);
+                return sm.Add(now, s.Value!.Value);
+            });
             foreach (var f in fans)
             {
                 if (fatal is not null || checking) break; // stopped: only report, never drive the fans again; or the fan check has them
@@ -312,7 +377,8 @@ sealed class MainForm : Form
                     {
                         var curve = Curve.Parse(f.Curve);
                         float? t = temps.FirstOrDefault(s => s.Identifier.ToString() == f.Sensor)?.Value;
-                        var pct = t is not float tv || float.IsNaN(tv) || tv >= PanicTemp ? 100 : Curve.Interp(curve, tv);
+                        // the curve follows the 10 s average; the 90 °C safety looks at the live reading
+                        var pct = t is not float tv || float.IsNaN(tv) || tv >= PanicTemp ? 100 : Curve.Interp(curve, avg.GetValueOrDefault(f.Sensor, tv));
                         f.Control.Control.SetSoftware(IsPump(f.Control) ? Math.Max(pct, PumpMin) : pct);
                         f.Error = null;
                         continue;
@@ -359,6 +425,7 @@ sealed class MainForm : Form
         autostart,
         night,
         nightActive,
+        darkLock,
         tempRgb,
         fanCheck,
         canSaveCheck = checkMin.Count > 0,
@@ -419,7 +486,7 @@ sealed class MainForm : Form
                     tempRgb = new TempRgb(m.GetProperty("enabled").GetBoolean(), lo, hi);
                     liveColor = null;
                     if (tempRgb.Enabled) TempColorTick();
-                    else if (!(nightActive && night.RgbOff)) RestoreRgbLook();
+                    else if (!rgbDark) RestoreRgbLook();
                     Save(); SendInit();
                     Toast(tempRgb.Enabled ? $"Цвет от температуры: синий {lo} °C → красный {hi} °C" : "Цвет от температуры выключен");
                     break;
@@ -527,6 +594,24 @@ sealed class MainForm : Form
                     Toast("Удалено: " + del.Name);
                     break;
 
+                // Dialogs open after this handler returns: a modal loop inside a WebView2 event is not allowed.
+                case "backup":
+                case "restore":
+                    var restore = m.GetProperty("type").GetString() == "restore";
+                    BeginInvoke(() =>
+                    {
+                        try { if (restore) Restore(); else Backup(); }
+                        catch (Exception e) { Toast((restore ? "Не удалось восстановить: " : "Не удалось сохранить копию: ") + e.Message, error: true); }
+                    });
+                    break;
+
+                case "darkLock":
+                    darkLock = m.GetProperty("on").GetBoolean();
+                    Darkness();
+                    Save(); SendInit();
+                    Toast(darkLock ? "Подсветка и экран будут гаснуть при блокировке и сне" : "При блокировке подсветка больше не гаснет");
+                    break;
+
                 case "autostart":
                     var on = m.GetProperty("on").GetBoolean();
                     Autostart.Set(on);
@@ -578,9 +663,10 @@ sealed class MainForm : Form
     void Save()
     {
         // At night the config keeps the day state, so a restart in the morning doesn't wake up in night mode.
-        var (rules, pre, screen) = nightActive ? (dayRules, dayPreset, dayLcd) : (CurrentRules(), preset, lcd?.Current);
+        var (rules, pre) = nightActive ? (dayRules, dayPreset) : (CurrentRules(), preset);
+        var screen = lcdDark ? lcdBeforeDark : lcd?.Current;
         File.WriteAllText(ConfigPath, JsonSerializer.Serialize(new Config(timer.Interval, rules, pre, rgb, [.. profiles], rgbPrev,
-            [.. lcdItems], screen, lcd?.Rotation ?? 0, autostart, night, tempRgb), Json));
+            [.. lcdItems], screen, lcd?.Rotation ?? 0, autostart, night, tempRgb, darkLock), Json));
     }
 
     /// <summary>Same name = overwrite, so a profile can be updated after tweaking curves. Applies it right away.</summary>
@@ -609,36 +695,74 @@ sealed class MainForm : Form
         if (want == nightActive) return;
         if (want)
         {
-            (dayRules, dayPreset, dayLcd) = (CurrentRules(), preset, lcd?.Current);
+            (dayRules, dayPreset) = (CurrentRules(), preset);
             nightActive = true;
             if (Presets.Any(p => p.Id == night.Preset) || profiles.Any(p => p.Id == night.Preset)) ApplyPreset(night.Preset);
-            if (night.LcdOff) lcd?.Play(null);
-            if (night.RgbOff) MysticLight.ApplyLive(MysticLight.Fx(0), 1, 0, (0, 0, 0), false);
+            Darkness();
         }
         else
         {
             nightActive = false;
             ApplyRules(dayRules);
             preset = dayPreset;
-            if (night.LcdOff && dayLcd is not null) lcd?.Play(dayLcd, lcdItems.FirstOrDefault(i => i.Id == dayLcd)?.Bounce ?? false);
+            Darkness();
             Save();
-            if (night.RgbOff) RestoreRgbLook();
         }
         SendInit();
+    }
+
+    /// <summary>Lighting and screen off while night mode wants it or the PC is locked / asleep; back on when neither does.</summary>
+    void Darkness()
+    {
+        bool off = darkLock && (locked || asleep);
+        bool lcdWant = off || nightActive && night.LcdOff, rgbWant = off || nightActive && night.RgbOff;
+        if (lcdWant != lcdDark)
+        {
+            if (lcdWant) { lcdBeforeDark = lcd?.Current; lcd?.Play(null); }
+            else if (lcdBeforeDark is not null) lcd?.Play(lcdBeforeDark, lcdItems.FirstOrDefault(i => i.Id == lcdBeforeDark)?.Bounce ?? false);
+            lcdDark = lcdWant;
+        }
+        if (rgbWant != rgbDark)
+        {
+            rgbDark = rgbWant;
+            if (rgbWant) MysticLight.ApplyLive(MysticLight.Fx(0), 1, 0, (0, 0, 0), false);
+            else RestoreRgbLook();
+        }
+    }
+
+    void OnSession(object? _, SessionSwitchEventArgs e)
+    {
+        if (e.Reason is not (SessionSwitchReason.SessionLock or SessionSwitchReason.SessionUnlock)) return;
+        OnUi(() => { locked = e.Reason == SessionSwitchReason.SessionLock; DarkSafe(); });
+    }
+
+    void OnPower(object? _, PowerModeChangedEventArgs e)
+    {
+        if (e.Mode is not (PowerModes.Suspend or PowerModes.Resume)) return;
+        OnUi(() => { asleep = e.Mode == PowerModes.Suspend; DarkSafe(); });
+    }
+
+    // Synchronous: on Suspend the PC is about to sleep, a queued call could run only after waking.
+    void OnUi(Action a) { if (IsDisposed || !IsHandleCreated) return; if (InvokeRequired) Invoke(a); else a(); }
+
+    void DarkSafe()
+    {
+        try { Darkness(); }
+        catch (Exception e) { Toast("Подсветка при блокировке: " + e.Message, error: true); }
     }
 
     /// <summary>Back to the user's own lighting (or the temperature color, which the next tick paints).</summary>
     void RestoreRgbLook()
     {
         liveColor = null;
-        if (tempRgb.Enabled && !(nightActive && night.RgbOff)) { TempColorTick(); return; }
+        if (tempRgb.Enabled && !rgbDark) { TempColorTick(); return; }
         if (rgb is { } s) MysticLight.ApplyLive(MysticLight.Fx(s.Effect), s.Speed, s.Brightness, Hex(s.Color), s.Rainbow);
         else if (rgbBoot is not null) MysticLight.WriteLive(rgbBoot);
     }
 
     void TempColorTick()
     {
-        if (!tempRgb.Enabled || (nightActive && night.RgbOff) || CpuTemp() is not float t || float.IsNaN(t)) return;
+        if (!tempRgb.Enabled || rgbDark || CpuTemp() is not float t || float.IsNaN(t)) return;
         var c = Auto.TempColor(t, tempRgb.Min, tempRgb.Max);
         if (c == liveColor) return;
         MysticLight.ApplyLive(MysticLight.Fx(1), 1, 10, c, false);
@@ -738,6 +862,8 @@ sealed class MainForm : Form
 
     protected override void OnFormClosed(FormClosedEventArgs e)
     {
+        SystemEvents.SessionSwitch -= OnSession; // static events: would keep calling a closed form
+        SystemEvents.PowerModeChanged -= OnPower;
         timer.Stop();
         RestoreBios();
         lcd?.Dispose(); // the screen goes back to its own logo

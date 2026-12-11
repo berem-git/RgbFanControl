@@ -172,6 +172,9 @@
   .switch.on::after { transform: translateX(20px); }
   .autorun { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 14px; font-size: 12px; color: var(--muted); font-weight: 600; cursor: pointer; }
   .autorun .switch { transform: scale(.85); }
+  .backup { display: flex; flex-direction: column; gap: 4px; margin-top: 12px; font-size: 12px; color: var(--muted); font-weight: 600; text-align: left; }
+  .backup button { all: unset; cursor: pointer; color: var(--text); }
+  .backup button:hover { color: #c084ff; }
   input[type=range] { -webkit-appearance: none; appearance: none; width: 220px; height: 6px; border-radius: 9px; background: linear-gradient(90deg, var(--fill, #a64dff) var(--p, 100%), rgba(255, 255, 255, .1) 0); }
   input[type=range]::-webkit-slider-thumb { -webkit-appearance: none; width: 18px; height: 18px; border-radius: 50%; background: #fff; box-shadow: 0 2px 10px rgba(0, 0, 0, .5); cursor: pointer; }
   .num { min-width: 46px; text-align: right; font-weight: 700; font-variant-numeric: tabular-nums; }
@@ -195,7 +198,8 @@
   .num-in { width: 70px; text-align: center; }
   select.inp { min-width: 220px; cursor: pointer; }
   .n-time { display: flex; align-items: center; gap: 10px; color: var(--muted); }
-  .night-card { padding: 14px 22px; max-width: 720px; }
+  .night-card, .lock-card { padding: 14px 22px; max-width: 720px; }
+  .lock-card { margin-top: 18px; }
 
   /* temperature color */
   .temprgb { padding: 20px 22px; }
@@ -363,6 +367,8 @@
     <div class="val"><b id="cpuTemp">—</b><small>CPU °C</small></div>
     <div class="pill" id="adminPill">…</div>
     <label class="autorun" title="Стартует свёрнутой в трей при входе в Windows"><span>Запуск с Windows</span><button class="switch" id="autorun"></button></label>
+    <div class="backup" title="Профили, кривые, подсветка, расписания и картинки экрана — в один файл"><span>Копия настроек</span>
+      <span><button id="bkSave">Сохранить</button> · <button id="bkLoad">Восстановить</button></span></div>
   </div>
 </aside>
 
@@ -421,6 +427,9 @@
       <div class="row"><label>Экран водянки — логотип</label><button class="switch" id="nLcd"></button></div>
     </div>
     <p class="hint" style="margin-top:14px;text-align:left">Если ночью поменять настройки вручную, утром всё равно вернётся то, что было днём. При 90 °C кулеры уходят на 100 % и ночью.</p>
+    <div class="card lock-card">
+      <div class="row" style="border:0"><label>Гасить подсветку и экран водянки, когда ПК заблокирован (Win+L) или спит</label><button class="switch" id="darkLock"></button></div>
+    </div>
   </section>
 
   <section id="lcd">
@@ -569,6 +578,9 @@ function syncRgb(redrawSwatches = true) {
 
 $("#rainbow").onclick = () => { ui.rainbow = !ui.rainbow; syncRgb(); };
 $("#autorun").onclick = () => post({ type: "autostart", on: !S.autostart });
+$("#darkLock").onclick = () => post({ type: "darkLock", on: !S.darkLock });
+$("#bkSave").onclick = () => post({ type: "backup" });
+$("#bkLoad").onclick = () => confirm("Текущие настройки заменятся настройками из копии. Продолжить?") && post({ type: "restore" });
 $("#speed").oninput = e => { ui.speed = +e.target.value; syncRgb(false); }; // the board has 3 speeds: 0 / 50 / 100 %
 $("#bright").oninput = e => { ui.brightness = +e.target.value; syncRgb(false); };
 $("#apply").onclick = () => post({ type: "rgb", effect: ui.effect, color: ui.color, rainbow: ui.rainbow, speed: ui.speed, brightness: ui.brightness });
@@ -1033,6 +1045,7 @@ function onInit(m) {
   $("#adminPill").className = "pill " + (m.admin ? "ok" : "bad");
   $("#adminPill").textContent = m.admin ? "Права админа" : "Без прав админа";
   $("#autorun").classList.toggle("on", !!m.autostart);
+  $("#darkLock").classList.toggle("on", m.darkLock !== false);
   if (m.rgb) Object.assign(ui, { effect: m.rgb.effect, color: m.rgb.color.toLowerCase(), rainbow: m.rgb.rainbow, speed: m.rgb.speed, brightness: m.rgb.brightness });
   syncRgb(); renderPresets(); if (!dragging) renderFans(); renderLcd();
   renderTempRgb(); renderNight(); renderFanCheck();

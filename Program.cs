@@ -103,6 +103,9 @@ static class Program
         var task = System.Xml.Linq.XDocument.Parse(Autostart.TaskXml(@"D:\R&D <x>\a.exe", @"PC\user"));
         Check(task.Descendants().First(x => x.Name.LocalName == "Command").Value == @"D:\R&D <x>\a.exe"
               && task.Descendants().First(x => x.Name.LocalName == "ExecutionTimeLimit").Value == "PT0S", "XML задания автозапуска");
+        var sm = new Smoother(10_000);
+        Check(sm.Add(0, 40) == 40 && sm.Add(2000, 40) == 40 && sm.Add(4000, 40) == 40 && sm.Add(6000, 40) == 40 && sm.Add(8000, 80) == 48
+              && sm.Add(30_000, 80) == 80, "сглаживание температуры");
         Check(Curve.Floor("40:25 60:35 75:60 85:100", 40) == "40:40 60:40 75:60 85:100", "кривая с минимумом");
         TimeOnly T(string s) => TimeOnly.Parse(s);
         Check(Auto.IsNight(T("23:30"), T("23:00"), T("08:00")) && Auto.IsNight(T("03:00"), T("23:00"), T("08:00"))
@@ -118,6 +121,18 @@ static class Program
 }
 
 /// <summary>Fan curve: points "temp:percent", temps strictly rising, percent 0..100. One point = fixed speed.</summary>
+/// <summary>Average of the readings over the last windowMs: a short spike (opening a program) doesn't rev the fans.</summary>
+sealed class Smoother(long windowMs)
+{
+    readonly Queue<(long T, float V)> q = new();
+    public float Add(long nowMs, float v)
+    {
+        q.Enqueue((nowMs, v));
+        while (q.Peek().T < nowMs - windowMs) q.Dequeue();
+        return q.Average(x => x.V);
+    }
+}
+
 static class Curve
 {
     public static float[][] Parse(string text)
@@ -153,7 +168,7 @@ static class Curve
 
 record Config(int IntervalMs, FanRule[] Fans, string? Preset = null, RgbState? Rgb = null, FanProfile[]? Profiles = null, RgbState? RgbPrev = null,
                      LcdItem[]? LcdItems = null, string? LcdMedia = null, int LcdRotation = 0, bool Autostart = true,
-                     NightMode? Night = null, TempRgb? TempColor = null);
+                     NightMode? Night = null, TempRgb? TempColor = null, bool DarkWhenLocked = true);
 
 /// <summary>From..To (may cross midnight): fans on Preset, lighting off, AIO screen on its logo. Day state comes back after.</summary>
 record NightMode(bool Enabled = false, string From = "23:00", string To = "08:00", string Preset = "silent", bool RgbOff = true, bool LcdOff = true);
